@@ -1,0 +1,54 @@
+MIB-BROWSER-DEMO-MIB DEFINITIONS ::= BEGIN
+
+--
+-- MIB 浏览器示例：CPU 使用率 trap
+-- 放在 net-snmp 预留给本地实验的 netSnmpPlaypen 节点下，正式产品请换成公司自己的企业号
+--
+
+IMPORTS
+    MODULE-IDENTITY, OBJECT-TYPE, NOTIFICATION-TYPE, Gauge32
+        FROM SNMPv2-SMI
+    DisplayString
+        FROM SNMPv2-TC
+    netSnmpPlaypen
+        FROM NET-SNMP-MIB;
+
+mibBrowserDemo MODULE-IDENTITY
+    LAST-UPDATED "202611130000Z"
+    ORGANIZATION "MIB Browser Demo"
+    CONTACT-INFO "N/A"
+    DESCRIPTION  "Example notification reporting CPU usage, sent by sysinfo.cgi."
+    ::= { netSnmpPlaypen 100 }
+
+demoNotifications OBJECT IDENTIFIER ::= { mibBrowserDemo 0 }
+demoObjects       OBJECT IDENTIFIER ::= { mibBrowserDemo 1 }
+
+demoCpuUsage OBJECT-TYPE
+    SYNTAX      Gauge32 (0..10000)
+    UNITS       "0.01 percent"
+    MAX-ACCESS  accessible-for-notify
+    STATUS      current
+    DESCRIPTION "CPU usage in hundredths of a percent, e.g. 1234 = 12.34%."
+    ::= { demoObjects 1 }
+
+demoCpuUsageText OBJECT-TYPE
+    SYNTAX      DisplayString
+    MAX-ACCESS  accessible-for-notify
+    STATUS      current
+    DESCRIPTION "CPU usage as text, e.g. 12.34%."
+    ::= { demoObjects 2 }
+
+demoReportTime OBJECT-TYPE
+    SYNTAX      DisplayString
+    MAX-ACCESS  accessible-for-notify
+    STATUS      current
+    DESCRIPTION "Local system time when the CPU usage was sampled."
+    ::= { demoObjects 3 }
+
+demoCpuUsageNotification NOTIFICATION-TYPE
+    OBJECTS     { demoCpuUsage, demoCpuUsageText, demoReportTime }
+    STATUS      current
+    DESCRIPTION "Reports the current CPU usage of the system."
+    ::= { demoNotifications 1 }
+
+END

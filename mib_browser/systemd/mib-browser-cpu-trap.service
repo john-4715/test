@@ -1,0 +1,23 @@
+# MIB 浏览器：定时通过 snmptrap 上报 CPU 使用率
+# 上报间隔、接收地址在 cgi-src/Makefile 中设置（REPORT_INTERVAL、TRAP_HOST、TRAP_PORT），由 install.sh 安装
+#
+#   systemctl status mib-browser-cpu-trap      查看状态
+#   journalctl -u mib-browser-cpu-trap -f      查看每次上报的结果
+#   systemctl stop/start mib-browser-cpu-trap  停止/启动上报
+
+[Unit]
+Description=MIB Browser: report CPU usage via SNMP trap periodically
+After=network-online.target snmptrapd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/var/www/html/mib/cgi-bin/sysinfo.cgi --daemon
+Restart=on-failure
+RestartSec=10
+# 以临时的非特权用户运行（只需读取 /proc/stat 和执行 snmptrap，不需要 root）
+DynamicUser=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

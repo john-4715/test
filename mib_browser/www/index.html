@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MIB 浏览器</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <h1>MIB 浏览器</h1>
+  <nav class="tabs" aria-label="页面">
+    <a href="#mib" data-view="mib">MIB 浏览</a>
+    <a href="#traps" data-view="traps">Trap 查看</a>
+  </nav>
+  <form id="agent" class="agent" autocomplete="off" onsubmit="return false">
+    <label>代理地址 <input id="host" value="localhost" size="14"></label>
+    <label>端口 <input id="port" type="number" value="161" min="1" max="65535" class="num"></label>
+    <label>版本
+      <select id="version">
+        <option value="1">v1</option>
+        <option value="2c" selected>v2c</option>
+        <option value="3">v3</option>
+      </select>
+    </label>
+    <span class="v12">
+      <label>读团体名 <input id="community" value="public" size="9"></label>
+      <label>写团体名 <input id="wcommunity" value="private" size="9"></label>
+    </span>
+    <span class="v3" hidden>
+      <label>用户名 <input id="user" size="9"></label>
+      <label>安全级别
+        <select id="level">
+          <option>noAuthNoPriv</option>
+          <option>authNoPriv</option>
+          <option selected>authPriv</option>
+        </select>
+      </label>
+      <label class="auth">认证
+        <select id="authProto"><option>MD5</option><option selected>SHA</option><option>SHA-224</option><option>SHA-256</option><option>SHA-384</option><option>SHA-512</option></select>
+        <input id="authPass" type="password" size="9" placeholder="认证密码">
+      </label>
+      <label class="priv">加密
+        <select id="privProto"><option>DES</option><option selected>AES</option><option>AES-192</option><option>AES-256</option></select>
+        <input id="privPass" type="password" size="9" placeholder="加密密码">
+      </label>
+    </span>
+    <label>超时(秒) <input id="timeout" type="number" value="2" min="0.1" max="10" step="0.5" class="num"></label>
+    <label>重试 <input id="retries" type="number" value="1" min="0" max="5" class="num"></label>
+  </form>
+</header>
+
+<main class="layout" id="view-mib">
+  <aside class="tree-pane">
+    <div class="tree-search">
+      <input id="search" type="search" placeholder="搜索节点名或 OID">
+    </div>
+    <div id="tree" class="tree" role="tree" aria-label="MIB 树">
+      <div class="muted pad">正在加载 MIB 树…</div>
+    </div>
+  </aside>
+
+  <section class="work-pane">
+    <div class="ops">
+      <div class="row">
+        <label class="grow">OID <input id="oid" value="system" spellcheck="false"></label>
+        <button data-op="get" title="Enter">Get</button>
+        <button data-op="getnext" title="自动前进到下一个 OID，可连续点击">GetNext</button>
+        <button data-op="walk">Walk</button>
+        <button data-op="table">表格视图</button>
+      </div>
+      <div class="row">
+        <label>类型
+          <select id="settype">
+            <option value="s">s STRING</option>
+            <option value="i">i INTEGER</option>
+            <option value="u">u Unsigned32</option>
+            <option value="t">t TimeTicks</option>
+            <option value="a">a IpAddress</option>
+            <option value="o">o OBJECT IDENTIFIER</option>
+            <option value="x">x 十六进制串</option>
+            <option value="d">d 十进制串</option>
+            <option value="b">b BITS</option>
+          </select>
+        </label>
+        <label class="grow">值 <input id="setvalue" spellcheck="false"></label>
+        <button data-op="set" class="warn">Set</button>
+      </div>
+    </div>
+
+    <details id="sys" class="info" open>
+      <summary>系统信息 <span class="muted">（C++ CGI：sysinfo.cgi）</span></summary>
+      <div class="sys">
+        <span>系统时间 <b id="sys-time" class="mono">—</b> <span id="sys-tz" class="muted"></span></span>
+        <span>开机时长 <span id="sys-uptime">—</span></span>
+        <span>主机 <span id="sys-host">—</span></span>
+        <span class="spacer"></span>
+        <button id="trap-btn" type="button">上报 CPU 使用率（snmptrap）</button>
+      </div>
+      <div id="trap-result" class="status sys-result" hidden></div>
+    </details>
+
+    <details id="info" class="info" open>
+      <summary>节点详情 <span id="info-title" class="muted"></span></summary>
+      <pre id="info-body" class="muted">在左侧选择一个节点查看其定义。</pre>
+    </details>
+
+    <div class="result-bar">
+      <span id="status" class="status">就绪</span>
+      <span class="spacer"></span>
+      <input id="filter" type="search" placeholder="筛选结果" size="14">
+      <button id="export" type="button">导出 CSV</button>
+      <button id="clear" type="button">清空</button>
+    </div>
+    <div class="result-wrap">
+      <table id="result" class="result">
+        <thead></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<main class="trap-view" id="view-traps" hidden>
+  <div id="trap-config" class="trap-config muted">正在读取 snmptrapd 配置…</div>
+  <div class="trap-toolbar">
+    <label><input type="checkbox" id="trap-auto" checked> 自动刷新（3 秒）</label>
+    <button id="trap-refresh" type="button">刷新</button>
+    <input id="trap-filter" type="search" placeholder="筛选来源、类型或变量" size="22">
+    <span class="spacer"></span>
+    <span id="trap-count" class="muted"></span>
+    <button id="trap-clear" type="button" title="只清空本页显示，不删除服务器上的记录">清空列表</button>
+    <button id="trap-test" type="button" title="采样 CPU 使用率并发送一个 trap（sysinfo.cgi）">发送测试 trap</button>
+  </div>
+  <div id="trap-status" class="status"></div>
+  <div class="result-wrap">
+    <table class="result traps">
+      <thead><tr><th>#</th><th>时间</th><th>来源</th><th>Trap 类型</th><th>变量</th></tr></thead>
+      <tbody id="trap-body"></tbody>
+    </table>
+    <div id="trap-empty" class="muted pad">还没有收到 trap。</div>
+  </div>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>
