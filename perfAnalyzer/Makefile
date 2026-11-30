@@ -82,10 +82,12 @@ report: release
 	@echo "[1/3] perf script 解析符号..."
 	@KALL=""; [ -f "$(KALLSYMS)" ] && KALL="--kallsyms=$(KALLSYMS)"; \
 	 SYM=""; [ -d "$(SYMFS)" ] && SYM="--symfs=$(SYMFS)"; \
-	 $(PERF) script $(PERF_SCRIPT_FLAGS) -i $(DATA) $$SYM $$KALL > $(OUT_DIR)/out.perf 2> $(OUT_DIR)/perf_script.log || \
+	 $(PERF) script $(PERF_SCRIPT_FLAGS) --show-mmap-events -i $(DATA) $$SYM $$KALL > $(OUT_DIR)/out.perf 2> $(OUT_DIR)/perf_script.log || \
 	 { echo "perf script 失败，详见 $(OUT_DIR)/perf_script.log"; exit 1; }
 	@echo "[2/3] 生成分析报告..."
-	@./$(TARGET) $(OUT_DIR)/out.perf --duration $(DURATION) \
+	@# --show-mmap-events 提供内存映射，--symfs 让 perf_analyzer 能在符号目录中补解析 perf 没解析出的栈帧
+	@SYM=""; [ -d "$(SYMFS)" ] && SYM="--symfs $(SYMFS)"; \
+	 ./$(TARGET) $(OUT_DIR)/out.perf --duration $(DURATION) $$SYM \
 	    --folded-out $(OUT_DIR)/out.folded > $(OUT_DIR)/report.md
 	@echo "[3/3] 生成火焰图..."
 	@if [ -x "$(FLAMEGRAPH)/flamegraph.pl" ]; then \

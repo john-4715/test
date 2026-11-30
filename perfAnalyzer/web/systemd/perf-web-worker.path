@@ -1,0 +1,10 @@
+[Unit]
+Description=perf-web：监视上传目录，有新任务时启动 worker 生成火焰图和报告
+
+[Path]
+# upload.cgi 把完整收到的任务目录改名到这里；worker 处理时移走，目录变空
+DirectoryNotEmpty=@DATA_DIR@/incoming
+Unit=perf-web-worker.service
+
+[Install]
+WantedBy=multi-user.target

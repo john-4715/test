@@ -1,0 +1,15 @@
+[Unit]
+Description=perf-web worker：解压上传的 perf 数据包，生成火焰图、热点报告和瓶颈报告
+
+[Service]
+Type=oneshot
+# 以 @WORKER_USER@ 身份运行才能访问 /home 下的 perfAnalyzer、FlameGraph 和符号目录；
+# 附加 www-data 组并使用 UMask=0002，与 lighttpd（www-data）共用数据目录
+User=@WORKER_USER@
+SupplementaryGroups=www-data
+UMask=0002
+Environment=PERF_WEB_CONF=/etc/perf-web/perf-web.conf
+ExecStart=/usr/local/lib/perf-web/perf-web-worker.sh
+# 处理大文件时 perf script 可能需要较长时间
+TimeoutStartSec=2h
+Nice=10

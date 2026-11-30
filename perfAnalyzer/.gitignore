@@ -1,0 +1,12 @@
+# 编译产物
+build/
+/perf_analyzer
+*.o
+*.d
+web/www/cgi-bin/*.cgi
+web/cgi-src/.config
+script/latprobe
+
+# 生成结果
+report/
+dist/

@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>perf 火焰图分析</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <h1>perf 火焰图分析</h1>
+  <span class="muted">上传开发板采集的 perf 数据包，自动生成火焰图、热点报告和瓶颈报告</span>
+</header>
+
+<main class="layout">
+  <aside class="side">
+    <section class="card">
+      <h2>上传数据包</h2>
+      <label id="drop" class="drop" tabindex="0">
+        <input id="file" type="file" accept=".gz,.tgz,application/gzip" hidden>
+        <span id="drop-text">拖放 .tar.gz 到这里，或点击选择文件</span>
+      </label>
+      <div class="row">
+        <label>平台
+          <select id="platform">
+            <option value="auto" selected>自动识别</option>
+            <option value="ss">SS（armv7）</option>
+            <option value="e3">E3（aarch64）</option>
+          </select>
+        </label>
+        <label id="variant-wrap" hidden>E3 固件
+          <select id="variant">
+            <option value="short" selected>short</option>
+            <option value="full">full</option>
+          </select>
+        </label>
+        <span class="spacer"></span>
+        <button id="upload" class="primary" type="button" disabled>上传</button>
+      </div>
+      <div id="progress" class="progress" hidden><div class="bar"></div><span class="text"></span></div>
+      <div id="upload-msg" class="msg" hidden></div>
+      <p class="hint">
+        支持 <code>perf_capture.sh -z</code> 生成的压缩包，以及 PerfMonitor / <code>perf_bottleneck.sh</code>
+        结果目录的 .tar.gz。自动识别平台依据包内 info.txt 的内核架构。<span id="limit"></span>
+      </p>
+    </section>
+
+    <section class="card">
+      <div class="row">
+        <h2>符号目录</h2>
+        <span class="spacer"></span>
+        <input id="symfs-file" type="file" accept=".gz,.tgz,application/gzip" hidden>
+        <button id="symfs-add" type="button">添加</button>
+        <button id="symfs-del" type="button" class="danger" disabled>删除</button>
+      </div>
+      <div id="symfs-info" class="symfs-info muted">正在加载…</div>
+      <div id="symfs-progress" class="progress" hidden><div class="bar"></div><span class="text"></span></div>
+      <div id="symfs-msg" class="msg" hidden></div>
+      <p class="hint">
+        添加：上传 <code>rootfs_partition_unstripped</code> 目录打包的 .tar.gz，后台解压后，之后的任务用它解析函数名。
+        删除：恢复使用工程中按平台选择的符号目录。<span id="symfs-limit"></span>
+      </p>
+    </section>
+
+    <section class="card jobs-card">
+      <div class="row">
+        <h2>任务</h2>
+        <span class="spacer"></span>
+        <span id="jobs-state" class="muted"></span>
+        <button id="refresh" type="button">刷新</button>
+        <button id="clear-jobs" type="button" class="danger" disabled>清空</button>
+      </div>
+      <div id="jobs" class="jobs"><div class="muted pad">正在加载…</div></div>
+    </section>
+  </aside>
+
+  <section class="detail card" id="detail">
+    <div id="detail-empty" class="empty muted">在左侧选择一个任务查看火焰图和报告。</div>
+    <div id="detail-body" hidden>
+      <div class="detail-head">
+        <div>
+          <h2 id="d-name"></h2>
+          <div id="d-sub" class="muted"></div>
+        </div>
+        <span class="spacer"></span>
+        <span id="d-state" class="badge"></span>
+      </div>
+      <div id="d-error" class="msg error" hidden></div>
+      <div id="d-warn" class="msg warn" hidden></div>
+      <div id="d-note" class="msg note" hidden></div>
+      <nav class="tabs" id="tabs">
+        <a data-tab="flame">CPU 火焰图</a>
+        <a data-tab="memflame">内存火焰图</a>
+        <a data-tab="perf">热点报告</a>
+        <a data-tab="bottleneck">瓶颈报告</a>
+        <a data-tab="info">采集信息</a>
+        <a data-tab="log">处理日志</a>
+      </nav>
+      <div class="tab-body" id="tab-body"></div>
+    </div>
+  </section>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>
