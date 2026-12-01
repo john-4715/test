@@ -3,26 +3,23 @@
 #
 # 安装包把部署到另一台 Ubuntu 虚拟机所需的东西打在一起：
 #   perfAnalyzer 工程（perf_analyzer、script/gen_flame.sh、web/ 网页和 worker）、FlameGraph、
-#   主机版 perf 及其依赖库、交叉编译工具链、未 strip 的符号目录（rootfs_partition_unstripped）
+#   主机版 perf 及其依赖库、交叉编译工具链
+# 符号目录（rootfs_partition_unstripped）不打包，部署后在网页上传。
 # 在目标机上解压后执行 sudo ./setup.sh 安装（见 package/README.md）。
 #
 # 用法：
 #   ./build_package.sh                              默认内容，输出到 <工程目录>/dist/
-#   ./build_package.sh -s "rootfs_newarm"           只打包 SS 的符号目录
-#   ./build_package.sh -s "rootfs_newarm rootfs_arm64-short rootfs_arm64-full"   加上 E3 完整版（约 1.1 GB）
-#   ./build_package.sh -s none -t none              不含符号目录和工具链（约 20 MB，符号目录可在网页上传）
+#   ./build_package.sh -t none                      不含工具链（约 20 MB）
 #   ./build_package.sh -o /data/release             指定输出目录
 #
-# 路径可用环境变量覆盖：FLAMEGRAPH、G4_DIR、PERF_BIN（perf 的 ELF 程序，不是 Ubuntu 的包装脚本）
+# 路径可用环境变量覆盖：FLAMEGRAPH、PERF_BIN（perf 的 ELF 程序，不是 Ubuntu 的包装脚本）
 
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 PROJECT_DIR=$(dirname "$HERE")        # perfAnalyzer 工程根目录（本脚本在其 package/ 下）
 FLAMEGRAPH=${FLAMEGRAPH:-/home/hejr/FlameGraph}
-G4_DIR=${G4_DIR:-/home/hejr/workspace/facsplat_sw/G4_small}
 TOOLCHAINS="/opt/arm-buildroot-linux-gnueabihf_sdk-buildroot"
-SYMFS_LIST="rootfs_newarm rootfs_arm64-short"
 OUT_DIR="$PROJECT_DIR/dist"
 
 log()  { echo "[$(date '+%H:%M:%S')] $*"; }
@@ -31,24 +28,20 @@ die()  { echo "[$(date '+%H:%M:%S')] 错误: $*" >&2; exit 1; }
 usage() {
     cat << EOF
 用法: $0 [选项]
-  -s 列表   打包的符号目录（$G4_DIR 下的 rootfs 名称，空格分隔；none = 不打包）
-            默认 "$SYMFS_LIST"
   -t 列表   打包的交叉编译工具链目录（空格分隔；none = 不打包），默认 "$TOOLCHAINS"
   -o 目录   输出目录（默认 $OUT_DIR）
   -h        显示帮助
 EOF
 }
 
-while getopts "s:t:o:h" opt; do
+while getopts "t:o:h" opt; do
     case "$opt" in
-        s) SYMFS_LIST=$OPTARG ;;
         t) TOOLCHAINS=$OPTARG ;;
         o) OUT_DIR=$OPTARG ;;
         h) usage; exit 0 ;;
         *) usage; exit 1 ;;
     esac
 done
-[ "$SYMFS_LIST" = none ] && SYMFS_LIST=""
 [ "$TOOLCHAINS" = none ] && TOOLCHAINS=""
 
 # ---------------------------------------------------------------------------
@@ -60,9 +53,6 @@ done
 [ -x "$HERE/setup.sh" ] || die "找不到 $HERE/setup.sh"
 for tc in $TOOLCHAINS; do
     [ -d "$tc/bin" ] || die "工具链目录不存在：$tc"
-done
-for r in $SYMFS_LIST; do
-    [ -d "$G4_DIR/$r/rootfs_partition_unstripped" ] || die "符号目录不存在：$G4_DIR/$r/rootfs_partition_unstripped"
 done
 
 # perf：Ubuntu 的 /usr/bin/perf 是包装脚本，真正的程序在 /usr/lib/linux-tools/<内核版本>/perf
@@ -88,6 +78,7 @@ log "复制 perfAnalyzer 工程、FlameGraph"
 # 编译产物、生成的安装包和本机的示例输出不打包（目标机上重新编译）
 P=$(basename "$PROJECT_DIR")
 tar -C "$(dirname "$PROJECT_DIR")" -cf - \
+    --exclude="$P/.git" --exclude="$P/script/latprobe" \
     --exclude="$P/build" --exclude="$P/report" --exclude="$P/dist" --exclude="$P/perf_analyzer" \
     --exclude='*.o' --exclude='*.d' --exclude="$P/web/www/cgi-bin/*.cgi" --exclude="$P/web/cgi-src/.config" \
     "$P" | tar -C "$B/src" -xf -
@@ -125,20 +116,12 @@ done
         echo "工具链:     /opt/$(basename "$tc")（$("$gcc" --version 2>/dev/null | head -n 1)）"
     done
     [ -n "$TOOLCHAINS" ] || echo "工具链:     （未打包）"
-    for r in $SYMFS_LIST; do
-        app="$G4_DIR/$r/rootfs_partition_unstripped/opt/ApplicationServices/ApplicationServices"
-        if [ -f "$app" ]; then
-            echo "符号目录:   $r（ApplicationServices 编译时间 $(date -r "$app" '+%Y-%m-%d %H:%M')，md5 $(md5sum "$app" | cut -d' ' -f1)）"
-        else
-            echo "符号目录:   $r"
-        fi
-    done
-    [ -n "$SYMFS_LIST" ] || echo "符号目录:   （未打包，可在网页上传）"
+    echo "符号目录:   （不打包，在网页上传 rootfs_partition_unstripped）"
 } > "$B/MANIFEST.txt"
 sed 's/^/    /' "$B/MANIFEST.txt"
 
 # ---------------------------------------------------------------------------
-# 打包：工具链和符号目录很大，不复制，直接从原位置打进包里（--transform 改成包内路径）
+# 打包：工具链很大，不复制，直接从原位置打进包里（--transform 改成包内路径）
 # ---------------------------------------------------------------------------
 args=(-C "$STAGE" "$NAME")
 for tc in $TOOLCHAINS; do
@@ -147,13 +130,9 @@ for tc in $TOOLCHAINS; do
     # S：不修改符号链接的目标
     args+=(--transform "s,^$re/,$NAME/toolchain/$base/,S" -C "$(dirname "$tc")" "$base/")
 done
-for r in $SYMFS_LIST; do
-    re=$(printf '%s' "$r" | sed 's/[.[\*^$]/\\&/g')
-    args+=(--transform "s,^$re/,$NAME/G4/$r/,S" -C "$G4_DIR" "$r/rootfs_partition_unstripped")
-done
 
 pkg="$OUT_DIR/$NAME.tar.gz"
-log "打包 $pkg（工具链和符号目录较大，需要几分钟）"
+log "打包 $pkg（工具链较大，需要几分钟）"
 # 属主统一为 root，目标机上用 sudo 解压时不会出现开发机的用户 ID
 tar --owner=0 --group=0 --numeric-owner -czf "$pkg.part" "${args[@]}"
 mv "$pkg.part" "$pkg"

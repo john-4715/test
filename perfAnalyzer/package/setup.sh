@@ -7,7 +7,7 @@
 #   src/FlameGraph     flamegraph.pl 等脚本
 #   perf/              主机版 perf 及其依赖库（系统里没有能用的 perf 时使用）
 #   toolchain/<名称>/  交叉编译工具链（gen_flame.sh 用其中的 strip 核对板子上程序的版本，也可用于编译）
-#   G4/<rootfs>/rootfs_partition_unstripped   未 strip 的符号目录（火焰图解析函数名）
+#   G4/<rootfs>/rootfs_partition_unstripped   （可选，旧版安装包）未 strip 的符号目录；现在在网页上传
 #
 # 安装位置：
 #   /opt/perf-web/{perfAnalyzer,FlameGraph,perf,G4}
@@ -176,7 +176,7 @@ for r in "$BUNDLE"/G4/*/; do
     log "符号目录 $name（约 $(du -sh "$r" | cut -f1)）"
     install_tree "$r" "$PREFIX/G4/$name" root:root
 done
-[ -d "$PREFIX/G4" ] || { mkdir -p "$PREFIX/G4"; warn "安装包中没有符号目录：函数名需在网页上传 rootfs_partition_unstripped 后才能解析"; }
+[ -d "$PREFIX/G4" ] || { mkdir -p "$PREFIX/G4"; log "符号目录不在安装包中：在网页“符号目录”上传 rootfs_partition_unstripped"; }
 chmod 755 "$PREFIX/G4"
 
 # ---------------------------------------------------------------------------

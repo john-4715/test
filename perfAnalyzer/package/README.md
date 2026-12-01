@@ -10,16 +10,16 @@
 | FlameGraph | `/opt/perf-web/FlameGraph` | flamegraph.pl |
 | perf | `/usr/local/bin/perf` → `/opt/perf-web/perf` | 只在系统没有可用的 perf 时安装；依赖库只补系统缺少的 |
 | 交叉编译工具链 | `/opt/arm-buildroot-linux-gnueabihf_sdk-buildroot` | 与开发机路径相同；gen_flame.sh 用其中的 strip 核对板子上程序的版本，也可用于交叉编译 |
-| 符号目录 | `/opt/perf-web/G4/<rootfs>/rootfs_partition_unstripped` | 未 strip 的程序和库，火焰图据此解析函数名 |
+| 符号目录 | 不在安装包中，部署后在网页上传，存放在 `/var/lib/perf-web/symfs` | 未 strip 的程序和库（rootfs_partition_unstripped），火焰图据此解析函数名 |
 
-包内的 `MANIFEST.txt` 记录了 perf、工具链的版本，以及符号目录对应的 ApplicationServices 编译时间和 md5。
+包内的 `MANIFEST.txt` 记录了 perf、工具链的版本。
 
 ## 要求
 
 - Ubuntu 22.04 或更新版本，x86_64
 - 一个能 sudo 的普通用户（后台 worker 以该用户身份运行）
 - 80 端口空闲（lighttpd）
-- 磁盘约 2 GB（工具链约 800 MB，符号目录约 250 MB）
+- 磁盘约 2 GB（工具链约 800 MB，另加上传的符号目录）
 - 能访问 apt 软件源；离线时用 `--no-apt`，需预先装好 lighttpd、g++、make、python3、perl、file
 
 ## 安装
@@ -31,8 +31,8 @@ cd perf-web-bundle-*
 sudo ./setup.sh
 ```
 
-完成后访问 `http://<虚拟机IP>/perf/`。重复执行 `setup.sh` 即为更新：程序和符号目录被替换，
-已有的任务和 `/etc/perf-web/perf-web.conf` 中的配置保留；工具链目录已存在时跳过（`--force-toolchain` 覆盖）。
+完成后访问 `http://<虚拟机IP>/perf/`，先在网页左侧“符号目录”上传 rootfs_partition_unstripped（见下方“使用”）。
+重复执行 `setup.sh` 即为更新：程序被替换，已上传的符号目录、已有的任务和 `/etc/perf-web/perf-web.conf` 中的配置保留；工具链目录已存在时跳过（`--force-toolchain` 覆盖）。
 旧版安装包装在 `/opt/perf-web/perf_web` 的网页服务源码会在更新后删除（现在位于 `/opt/perf-web/perfAnalyzer/web`）。
 
 | 选项 | 说明 |
@@ -46,10 +46,9 @@ sudo ./setup.sh
 ## 使用
 
 1. 在开发板上采集：PerfMonitor 的结果（`/data/perfwork/PerfMonitor/*.tar.gz`）或 `perf_capture.sh -z` 的打包文件
-2. 网页上传 .tar.gz，任务列表中等待处理完成，查看火焰图、热点报告、瓶颈报告
-3. 固件更新后，符号目录要换成同一次编译的 `rootfs_partition_unstripped`：
-   - 在网页左侧“符号目录”上传（`tar -C G4_small/rootfs_newarm -czf rootfs.tar.gz rootfs_partition_unstripped`），或
-   - 重新生成安装包并执行 `setup.sh`
+2. 在网页左侧“符号目录”上传与板子固件同一次编译的 `rootfs_partition_unstripped`：
+   `tar -C G4_small/rootfs_newarm -czf rootfs.tar.gz rootfs_partition_unstripped`（固件更新后重新上传）
+3. 网页上传 .tar.gz，任务列表中等待处理完成，查看火焰图、热点报告、瓶颈报告
 
 任务详情中出现“版本不一致”警告，说明板子上的程序和符号目录不是同一次编译，函数名可能错位。
 
@@ -60,7 +59,7 @@ sudo ./setup.sh
 | 网页打不开 | `systemctl status lighttpd`；其他机器访问不了时检查防火墙：`sudo ufw allow 80/tcp` |
 | 任务一直“排队中” | `systemctl status perf-web-worker.path`，`journalctl -u perf-web-worker.service` |
 | 找不到 perf / perf 无法运行 | `sudo apt-get install linux-tools-generic linux-tools-$(uname -r)` 后重新执行 `setup.sh` |
-| 函数名没有解析 | 确认符号目录与固件一致；查看任务的 gen_flame.log |
+| 函数名没有解析 | 确认已在网页上传符号目录，且与固件一致；查看任务的 gen_flame.log |
 
 更多说明见 `/opt/perf-web/perfAnalyzer/README.md` 和 `/opt/perf-web/perfAnalyzer/web/README.md`。
 
@@ -68,9 +67,8 @@ sudo ./setup.sh
 
 ```sh
 cd perfAnalyzer/package
-./build_package.sh                                   # 默认：SS 和 E3 short 的符号目录 + ARM 工具链
-./build_package.sh -s "rootfs_newarm"                # 只要 SS 的符号目录
-./build_package.sh -s none -t none                   # 只有程序（约 20 MB），符号目录在网页上传
+./build_package.sh                                   # 默认：程序 + perf + ARM 工具链
+./build_package.sh -t none                           # 不含工具链（约 20 MB）
 ```
 
 输出在 `perfAnalyzer/dist/perf-web-bundle-<日期>.tar.gz`。
