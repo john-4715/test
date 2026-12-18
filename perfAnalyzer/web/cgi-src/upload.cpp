@@ -44,7 +44,10 @@ static void handle()
     std::string base = dataDir();
     std::string id = newJobId();
     std::string tmpDir = base + "/tmp/" + id;
-    if (mkdir(tmpDir.c_str(), 02775) != 0)
+    // mode 不带 setgid 位：数据目录本身是 2775(setgid)，子目录由内核自动继承 setgid 位和
+    // www-data 组，结果仍是 2775。lighttpd 的 systemd 服务带 RestrictSUIDSGID=yes，会用
+    // seccomp 拒绝 mode 里显式带 suid/sgid 位的 mkdir(返回 EPERM)，所以这里传 0775 而非 02775。
+    if (mkdir(tmpDir.c_str(), 0775) != 0)
         throw std::runtime_error("无法创建 " + tmpDir + "，请检查 install.sh 是否已创建数据目录");
 
     long long got = 0;

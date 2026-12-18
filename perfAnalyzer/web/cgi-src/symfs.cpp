@@ -1,13 +1,13 @@
-// symfs.cpp - 添加/删除上传的符号目录 rootfs_partition_unstripped（symfs.cgi）
+// symfs.cpp - 添加/删除上传的符号表（symfs.cgi）
 //
-// POST symfs.cgi?op=add&name=<原文件名>   请求体是 rootfs_partition_unstripped 的 .tar.gz
-// POST symfs.cgi?op=delete                删除已上传的符号目录
+// POST symfs.cgi?op=add&name=<原文件名>   请求体是 G4 编译生成的符号表包 <rootfs>.syms.tar.gz（export_syms.sh）
+// POST symfs.cgi?op=delete                删除已上传的符号表
 // GET  symfs.cgi                          当前状态（jobs.cgi?op=list 也会一起返回）
 //
 // CGI 只把请求放进队列：<数据目录>/incoming/symfs-<id>-add（含 upload.tar.gz、meta.json）
 // 或 symfs-<id>-del，由 worker 按顺序解压/删除（worker 同一时间只处理一件事，
-// 替换符号目录时不会有任务正在用它生成火焰图）。
-// 符号目录存在时，worker 生成火焰图用它（gen_flame.sh -s），否则用工程里按平台选择的目录。
+// 替换符号表时不会有任务正在用它生成火焰图）。worker 检查是否为符号表包（根目录有 .perf-syms）。
+// 符号表存在时，worker 生成火焰图用它解析用户态函数名（gen_flame.sh -s），否则只有内核函数名。
 
 #include "cgi_common.h"
 #include "perfweb.h"
@@ -19,7 +19,7 @@
 #include <iostream>
 
 #ifndef MAX_SYMFS_MB
-#define MAX_SYMFS_MB 4096
+#define MAX_SYMFS_MB 256
 #endif
 
 // 把准备好的 tmp/<name> 目录整体改名到 incoming/<name>，worker 只会看到完整的请求
@@ -41,7 +41,10 @@ static void submit(const std::string& name, const JsonObject& meta)
 static std::string makeTmpDir(const std::string& name)
 {
     std::string tmpDir = dataDir() + "/tmp/" + name;
-    if (mkdir(tmpDir.c_str(), 02775) != 0)
+    // mode 不带 setgid 位：父目录 tmp/ 是 2775(setgid)，子目录由内核自动继承 setgid 位和
+    // www-data 组。lighttpd 服务带 RestrictSUIDSGID=yes，seccomp 会拒绝 mode 里带 sgid 位的
+    // mkdir(EPERM)，所以传 0775 而非 02775（umask(002) 已在 handle() 中设置）。
+    if (mkdir(tmpDir.c_str(), 0775) != 0)
         throw std::runtime_error("无法创建 " + tmpDir + "，请检查 install.sh 是否已创建数据目录");
     return tmpDir;
 }
@@ -60,14 +63,14 @@ static void opAdd(const Params& q)
     long long got = 0;
     try {
         got = receiveGzipBody(tmpDir + "/upload.tar.gz", length,
-                              "不是 gzip 压缩文件，请上传 rootfs_partition_unstripped 目录打包的 .tar.gz");
+                              "不是 gzip 压缩文件，请上传 G4 编译生成的符号表包 <rootfs>.syms.tar.gz");
     } catch (...) {
         removeTree(tmpDir);
         throw;
     }
     submit(name, JsonObject()
                      .add("id", id)
-                     .add("name", cleanName(q.get("name"), "rootfs_partition_unstripped.tar.gz"))
+                     .add("name", cleanName(q.get("name"), "rootfs.syms.tar.gz"))
                      .add("size", got)
                      .add("uploaded", nowString())
                      .add("client", getenvStr("REMOTE_ADDR")));

@@ -407,6 +407,9 @@ bool isLibName(const string& raw)
 		"z_",
 		"inflate",
 		"deflate",
+		"pthread_",
+		"sem_",
+		"do_futex_wait", // libpthread 内部函数（信号量等待）
 	};
 	for (const auto& p : libPrefixes)
 		if (startsWith(n, p))

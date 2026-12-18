@@ -10,6 +10,7 @@
 <header class="topbar">
   <h1>perf 火焰图分析</h1>
   <span class="muted">上传开发板采集的 perf 数据包，自动生成火焰图、热点报告和瓶颈报告</span>
+  <span id="version" class="version muted"></span>
 </header>
 
 <main class="layout">
@@ -47,7 +48,7 @@
 
     <section class="card">
       <div class="row">
-        <h2>符号目录</h2>
+        <h2>符号表</h2>
         <span class="spacer"></span>
         <input id="symfs-file" type="file" accept=".gz,.tgz,application/gzip" hidden>
         <button id="symfs-add" type="button">添加</button>
@@ -57,8 +58,9 @@
       <div id="symfs-progress" class="progress" hidden><div class="bar"></div><span class="text"></span></div>
       <div id="symfs-msg" class="msg" hidden></div>
       <p class="hint">
-        添加：上传 <code>rootfs_partition_unstripped</code> 目录打包的 .tar.gz，后台解压后，之后的任务用它解析函数名。
-        删除：恢复使用工程中按平台选择的符号目录。<span id="symfs-limit"></span>
+        上传 G4 编译生成的符号表包 <code>G4_Builder/symbols/&lt;rootfs&gt;.syms.tar.gz</code>（几 MB，
+        与板子固件同一次编译；固件更新后重新上传），之后的任务用它解析用户态函数名。
+        没有上传时火焰图中只有内核函数名。<span id="symfs-limit"></span>
       </p>
     </section>
 
@@ -91,7 +93,9 @@
       <nav class="tabs" id="tabs">
         <a data-tab="flame">CPU 火焰图</a>
         <a data-tab="memflame">内存火焰图</a>
+        <a data-tab="offcpuflame">off-CPU 火焰图</a>
         <a data-tab="perf">热点报告</a>
+        <a data-tab="offcpu">等待报告</a>
         <a data-tab="bottleneck">瓶颈报告</a>
         <a data-tab="info">采集信息</a>
         <a data-tab="log">处理日志</a>

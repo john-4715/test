@@ -16,6 +16,7 @@
 #include "elf_symbolizer.h"
 #include "input_parser.h"
 #include "options.h"
+#include "report_resolver.h"
 
 using namespace std;
 
@@ -31,6 +32,10 @@ int main(int argc, char** argv)
 	// 地址清单换算模式：不需要输入文件
 	if (!opt.resolveAddrs.empty())
 		return resolveAddrList(opt);
+
+	// 瓶颈报告就地解析模式：不需要输入文件
+	if (!opt.resolveReport.empty())
+		return resolveReportFile(opt);
 
 	ifstream in(opt.input);
 	if (!in)

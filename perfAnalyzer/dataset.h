@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -50,6 +51,14 @@ struct ElfStats
 	size_t addrFrames = 0;				 // --addr 模式下以地址形式输出的栈帧数
 };
 
+// 被采集进程启动的子进程（--children），按命令链（如 "sh -> cp"）汇总
+struct ChildStat
+{
+	double launches = 0;				   // 启动次数（fork 出的进程数）
+	double w = 0;						   // 样本数
+	std::map<std::string, double> parents; // 启动它的线程 -> 次数
+};
+
 // 解析后的完整数据集
 struct Dataset
 {
@@ -63,6 +72,8 @@ struct Dataset
 	std::string inputFormat;
 	ElfStats elf;
 	std::unordered_map<std::string, std::string> addrDso; // 地址帧名 -> 板子上的完整文件路径
+	bool childrenTracked = false;					   // --children 且输入中有 FORK 事件
+	std::map<std::string, ChildStat> children;		   // 命令链 -> 统计
 
 	// 输出折叠栈（可直接交给 flamegraph.pl）
 	void writeFolded(const std::string& path, bool markKernel) const;

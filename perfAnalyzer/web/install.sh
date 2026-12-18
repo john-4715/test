@@ -7,9 +7,9 @@
 #
 # 部署位置：
 #   /var/www/html/perf                      网页和 CGI（lighttpd 以 www-data 运行，读不到 /home 下的文件）
-#   /var/lib/perf-web/{tmp,incoming,jobs,symfs}  上传文件、任务结果、上传的符号目录（cgi-src/Makefile 的 DATA_DIR）
+#   /var/lib/perf-web/{tmp,incoming,jobs,symfs}  上传文件、任务结果、上传的符号表（cgi-src/Makefile 的 DATA_DIR）
 #   /usr/local/lib/perf-web/                worker 脚本
-#   /etc/perf-web/perf-web.conf             worker 配置（perfAnalyzer、FlameGraph、符号目录路径）
+#   /etc/perf-web/perf-web.conf             worker 配置（perfAnalyzer、FlameGraph、符号表路径）
 #   /etc/systemd/system/perf-web-worker.{path,service}
 #   /etc/lighttpd/conf-available/20-perf-web.conf
 
@@ -73,6 +73,13 @@ echo "[2/7] 复制网页文件到 $DEST"
 mkdir -p "$DEST"
 rm -rf "$DEST/cgi-bin"
 cp -r "$SRC_DIR/www/." "$DEST/"
+# app.js、style.css 加上版本参数：更新后浏览器不会继续用缓存的旧文件（旧 app.js 配新 index.html 会出错）
+ver=$(cat "$DEST/app.js" "$DEST/style.css" | md5sum | cut -c1-8)
+sed -i -e "s|src=\"app.js[^\"]*\"|src=\"app.js?v=$ver\"|" -e "s|href=\"style.css[^\"]*\"|href=\"style.css?v=$ver\"|" "$DEST/index.html"
+# version.json 加上安装日期，网页右上角显示“版本 x · 安装于 日期 · 作者 x”
+if [ -f "$DEST/version.json" ]; then
+    sed -i "s|^}$|  ,\"build\": \"$(date '+%Y-%m-%d')\"\n}|" "$DEST/version.json"
+fi
 chown -R root:root "$DEST"
 find "$DEST" -type d -exec chmod 755 {} +
 find "$DEST" -type f -exec chmod 644 {} +
@@ -105,7 +112,8 @@ GEN_FLAME=${GEN_FLAME:-$ANALYZER_DIR/script/gen_flame.sh}
 for f in "$GEN_FLAME" "$FLAMEGRAPH/flamegraph.pl"; do
     sudo -u "$WORKER_USER" test -x "$f" || echo "      警告：$WORKER_USER 无法执行 $f，请修改 $WORKER_CONF"
 done
-sudo -u "$WORKER_USER" test -d "$G4_DIR" || echo "      警告：符号目录所在工程 $G4_DIR 不存在，函数名将无法解析（修改 $WORKER_CONF）"
+# 旧版配置中的 G4_DIR（网页不再使用工程中的符号目录，只用上传的符号表）
+grep -q '^G4_DIR=' "$WORKER_CONF" && sed -i '/^# 工程根目录：gen_flame.sh 在其下按平台选择/d; /^G4_DIR=/d' "$WORKER_CONF"
 command -v perf > /dev/null 2>&1 || echo "      警告：找不到 perf，火焰图将无法生成（apt install linux-tools-generic）"
 
 echo "[5/7] 安装 systemd 单元（worker 以 $WORKER_USER 身份运行）"

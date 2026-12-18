@@ -3,7 +3,7 @@
 #
 # 由 systemd 的 perf-web-worker.path 在 <数据目录>/incoming/ 有新任务时启动
 # （perf-web-worker.service：User=hejr，附加 www-data 组，UMask=0002），处理完所有排队任务后退出。
-# 以 hejr 身份运行，才能访问 /home/hejr 下的 perfAnalyzer、FlameGraph 和符号目录。
+# 以 hejr 身份运行，才能访问 /home/hejr 下的 perfAnalyzer 和 FlameGraph。
 #
 # 支持的压缩包：
 #   perf_capture.sh -z 生成的 <进程名>_<时间>.tar.gz          目录内有 perf.data、kallsyms、info.txt
@@ -12,12 +12,14 @@
 # 每个任务的结果：<数据目录>/jobs/<id>/
 #   meta.json     上传信息（upload.cgi 写入）
 #   status.json   处理状态：queued / running / done / failed，网页轮询显示
-#   out/          网页展示的文件：flame.svg、flame_mem.svg（内存缺页）、perf_report.md、bottleneck_report.md、info.txt、
-#                 gen_flame.log、gen_flame_mem.log、worker.log
+#   out/          网页展示的文件：flame.svg、flame_mem.svg（内存缺页）、flame_offcpu.svg（off-CPU 时间）、offcpu_report.md（等待报告）、
+#                 perf_report.md、bottleneck_report.md、info.txt、
+#                 gen_flame.log、gen_flame_mem.log、gen_flame_offcpu.log、worker.log
 #
-# 上传的符号目录（网页上“添加/删除 rootfs_partition_unstripped”，symfs.cgi 放入 incoming/symfs-<id>-add|del）：
-#   解压到 SYMFS_DIR（默认 <数据目录>/symfs/rootfs_partition_unstripped），状态写在 <数据目录>/symfs/status.json。
-#   SYMFS_DIR 存在时生成火焰图用它（gen_flame.sh -s），否则用 G4_DIR 下按平台选择的符号目录。
+# 符号表（网页上“添加/替换/删除”G4 编译生成的 <rootfs>.syms.tar.gz，symfs.cgi 放入 incoming/symfs-<id>-add|del）：
+#   解压到 SYMFS_DIR（默认 <数据目录>/symfs/rootfs_syms），状态写在 <数据目录>/symfs/status.json。
+#   生成火焰图时用它解析用户态函数名（gen_flame.sh -s）；没有上传时只有内核函数名。
+#   只接受符号表包（export_syms.sh 生成，根目录有 .perf-syms），不再接受未 strip 的 rootfs 目录。
 #
 # 手动运行：PERF_WEB_CONF=/etc/perf-web/perf-web.conf ./perf-web-worker.sh
 
@@ -32,18 +34,19 @@ DATA_DIR=${PERF_WEB_DATA:-${DATA_DIR:-/var/lib/perf-web}}
 ANALYZER_DIR=${ANALYZER_DIR:-/home/hejr/test/perfAnalyzer}
 GEN_FLAME=${GEN_FLAME:-$ANALYZER_DIR/script/gen_flame.sh}
 BOTTLENECK=${BOTTLENECK:-$ANALYZER_DIR/script/perf_bottleneck.sh}
+ANALYZER_BIN=${ANALYZER_BIN:-$ANALYZER_DIR/build/perf_analyzer}  # 用于解析瓶颈报告中的地址
 FLAMEGRAPH=${FLAMEGRAPH:-/home/hejr/FlameGraph}
-G4_DIR=${G4_DIR:-/home/hejr/workspace/facsplat_sw/G4_small}
 MAX_JOBS=${MAX_JOBS:-50}               # 最多保留的任务数，超过时删除最旧的
 MAX_EXTRACT_MB=${MAX_EXTRACT_MB:-4096} # 解压后的总大小上限
 JOB_TIMEOUT=${JOB_TIMEOUT:-1800}       # 生成火焰图的最长时间（秒）
 KEEP_INTERMEDIATE=${KEEP_INTERMEDIATE:-0}  # 1 = 保留解压出的数据和 perf script 中间文件
-SYMFS_DIR=${SYMFS_DIR:-$DATA_DIR/symfs/rootfs_partition_unstripped}  # 网页上传的符号目录
-MAX_SYMFS_EXTRACT_MB=${MAX_SYMFS_EXTRACT_MB:-16384}                  # 符号目录解压后的总大小上限
+SYMFS_DIR=${SYMFS_DIR:-$DATA_DIR/symfs/rootfs_syms}  # 网页上传的符号表
+MAX_SYMFS_EXTRACT_MB=${MAX_SYMFS_EXTRACT_MB:-1024}   # 符号表包解压后的总大小上限（通常 20 MB 左右）
 
 INCOMING="$DATA_DIR/incoming"
 JOBS="$DATA_DIR/jobs"
-SYMFS_STATE="$DATA_DIR/symfs"          # status.json：符号目录状态，网页显示
+SYMFS_STATE="$DATA_DIR/symfs"          # status.json：符号表状态，网页显示
+NO_SYMS="$SYMFS_STATE/.none"           # 没有上传符号表时传给 gen_flame.sh 的空目录（只解析内核函数名）
 
 now() { date '+%Y-%m-%d %H:%M:%S'; }
 
@@ -194,12 +197,6 @@ process_job() {
             write_status "$job" step="生成瓶颈报告"
             "$BOTTLENECK" -R "$root" >> "$wlog" 2>&1 || true
         fi
-        if [ -f "$root/bottleneck_report.md" ]; then
-            cp "$root/bottleneck_report.md" "$job/out/bottleneck_report.md"
-            outputs="$outputs bottleneck_report.md"
-        else
-            warnings="没有瓶颈报告（压缩包中没有 bottleneck_report.md，重新生成也失败）"
-        fi
     fi
 
     # 火焰图和热点报告：gen_flame.sh（perf script → perf_analyzer → flamegraph.pl）
@@ -212,17 +209,16 @@ process_job() {
             ss|e3) opts+=(-p "$platform") ;;
         esac
         [ "$platform" = e3 ] && opts+=(-v "${variant:-short}")
-        opts+=(-g "$G4_DIR" -a "$ANALYZER_DIR" -f "$FLAMEGRAPH" -o "$job/gen" -T "$(basename "$root")")
-        # 网页上传了符号目录时用它，否则 gen_flame.sh 按平台在 G4_DIR 下选择
+        opts+=(-s "$(job_symfs)" -a "$ANALYZER_DIR" -f "$FLAMEGRAPH" -o "$job/gen" -T "$(basename "$root")")
         local symfs_name
-        if [ -d "$SYMFS_DIR" ]; then
-            opts+=(-s "$SYMFS_DIR")
+        if has_syms; then
             symfs_name=$(json_get "$SYMFS_STATE/status.json" name)
-            write_status "$job" symfs="上传的 ${symfs_name:-rootfs_partition_unstripped}"
-            log "符号目录：上传的 ${symfs_name:-rootfs_partition_unstripped}（$SYMFS_DIR）" >> "$wlog"
+            write_status "$job" symfs="${symfs_name:-符号表}"
+            log "符号表：${symfs_name:-符号表}（$SYMFS_DIR）" >> "$wlog"
         else
-            write_status "$job" symfs="工程目录"
-            log "符号目录：$G4_DIR 下按平台选择" >> "$wlog"
+            write_status "$job" symfs="未上传"
+            log "符号表：未上传，只解析内核函数名" >> "$wlog"
+            warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "没有上传符号表：火焰图中只有内核函数名，用户态函数名无法解析（在“符号表”中上传 G4 编译生成的 .syms.tar.gz 后重新处理）")
         fi
 
         local rc=0
@@ -234,7 +230,9 @@ process_job() {
         [ -f "$job/gen/report.md" ] && [ -s "$job/gen/report.md" ] && cp "$job/gen/report.md" "$job/out/perf_report.md" && outputs="$outputs perf_report.md"
 
         local w
-        w=$(grep -E '警告|错误' "$job/out/gen_flame.log" | sed -E 's/^\[[0-9:]+\] //' | head -n 5)
+        # 没有上传符号表时，gen_flame.sh 关于符号目录的警告已由上面的提示代替
+        w=$(grep -E '警告|错误' "$job/out/gen_flame.log" | sed -E 's/^\[[0-9:]+\] //' |
+            { if has_syms; then cat; else grep -v -e "$NO_SYMS" -e '符号目录中没有'; fi; } | head -n 5)
         [ -n "$w" ] && warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "$w")
         if [ "$rc" -ne 0 ]; then
             [ "$rc" -eq 124 ] && w="生成火焰图超时（${JOB_TIMEOUT} 秒）" || w="gen_flame.sh 失败（返回 $rc），详见 gen_flame.log"
@@ -257,8 +255,7 @@ process_job() {
             ss|e3) mopts+=(-p "$platform") ;;
         esac
         [ "$platform" = e3 ] && mopts+=(-v "${variant:-short}")
-        [ -d "$SYMFS_DIR" ] && mopts+=(-s "$SYMFS_DIR")
-        mopts+=(-g "$G4_DIR" -a "$ANALYZER_DIR" -f "$FLAMEGRAPH" -o "$job/gen_mem" -t 0)
+        mopts+=(-s "$(job_symfs)" -a "$ANALYZER_DIR" -f "$FLAMEGRAPH" -o "$job/gen_mem" -t 0)
         local mrc=0
         timeout "$JOB_TIMEOUT" "$GEN_FLAME" "${mopts[@]}" "$root/mem" > "$job/out/gen_flame_mem.log" 2>&1 || mrc=$?
         sed -i 's/\x1b\[[0-9;]*m//g' "$job/out/gen_flame_mem.log"
@@ -272,8 +269,59 @@ process_job() {
         fi
     fi
 
+    # off-CPU 火焰图：PerfMonitor 的 offcpu/perf.data（上下文切换的调用栈 + 每次切出/切回的记录），
+    # 每个调用栈按线程这次离开 CPU 的时长计权重；kallsyms 由 gen_flame.sh 取同一结果目录 cpu/ 中的
+    if [ "$type" = bottleneck ] && [ -f "$root/offcpu/perf.data" ]; then
+        write_status "$job" step="生成 off-CPU 火焰图（线程在哪里等、等了多久）"
+        local oopts=() platform variant
+        platform=$(json_get "$job/meta.json" platform)
+        variant=$(json_get "$job/meta.json" variant)
+        case "$platform" in
+            ss|e3) oopts+=(-p "$platform") ;;
+        esac
+        [ "$platform" = e3 ] && oopts+=(-v "${variant:-short}")
+        oopts+=(-s "$(job_symfs)" -a "$ANALYZER_DIR" -f "$FLAMEGRAPH" -o "$job/gen_offcpu" -t 0)
+        local orc=0
+        timeout "$JOB_TIMEOUT" "$GEN_FLAME" "${oopts[@]}" "$root/offcpu" > "$job/out/gen_flame_offcpu.log" 2>&1 || orc=$?
+        sed -i 's/\x1b\[[0-9;]*m//g' "$job/out/gen_flame_offcpu.log"
+        [ -s "$job/gen_offcpu/flame.svg" ] && cp "$job/gen_offcpu/flame.svg" "$job/out/flame_offcpu.svg" && outputs="$outputs flame_offcpu.svg"
+        # off-CPU 分析报告：锁和同步等待（互斥锁/读写锁按调用点、条件变量、信号量），符号来自 symfs
+        [ -s "$job/gen_offcpu/report.md" ] && cp "$job/gen_offcpu/report.md" "$job/out/offcpu_report.md" && outputs="$outputs offcpu_report.md"
+        # 版本核对等警告和 CPU 火焰图相同，只报告失败
+        if [ "$orc" -eq 0 ] && grep -q '没有上下文切换样本' "$job/out/gen_flame_offcpu.log"; then
+            notes=$(printf '%s%s%s' "$notes" "${notes:+$'\n'}" "没有 off-CPU 火焰图：采集期间没有记录到上下文切换的调用栈")
+        elif [ "$orc" -ne 0 ]; then
+            [ "$orc" -eq 124 ] && w="生成 off-CPU 火焰图超时（${JOB_TIMEOUT} 秒）" || w="生成 off-CPU 火焰图失败（返回 $orc），详见 gen_flame_offcpu.log"
+            warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "$w")
+        fi
+    fi
+
+    # 瓶颈报告（等待报告生成之后）：perf_analyzer --resolve-report
+    #   - 上传了符号表时把 lib+0xoffset 地址（CPU 热点、线程为何离开 CPU、缺页位置、争用的锁）换成函数名/变量名；
+    #     没有符号表时传空目录，只整理格式（第 2 节每个原因改成小标题）
+    #   - 已生成等待报告时（--wait-report），第 2 节每个原因的线程/位置明细与之重复，换成一行指向等待报告
+    # 失败时用原始报告
+    if [ "$type" = bottleneck ]; then
+        if [ -f "$root/bottleneck_report.md" ]; then
+            local ropts=(--symfs "$(job_symfs)")
+            [ -f "$root/maps.txt" ] && ropts+=(--maps "$root/maps.txt")
+            [ -s "$job/out/offcpu_report.md" ] && ropts+=(--wait-report)
+            write_status "$job" step="整理瓶颈报告（解析函数名）"
+            if [ -x "$ANALYZER_BIN" ] && "$ANALYZER_BIN" --resolve-report "$root/bottleneck_report.md" "${ropts[@]}" \
+                    > "$job/out/bottleneck_report.md" 2>>"$wlog"; then
+                has_syms && notes=$(printf '%s%s%s' "$notes" "${notes:+$'\n'}" "瓶颈报告已用符号表解析出函数名")
+            else
+                log "瓶颈报告解析失败，使用原始报告" >> "$wlog"
+                cp "$root/bottleneck_report.md" "$job/out/bottleneck_report.md"
+            fi
+            outputs="$outputs bottleneck_report.md"
+        else
+            warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "没有瓶颈报告（压缩包中没有 bottleneck_report.md，重新生成也失败）")
+        fi
+    fi
+
     if [ "$KEEP_INTERMEDIATE" != 1 ]; then
-        rm -rf "$job/data" "$job/gen" "$job/gen_mem"
+        rm -rf "$job/data" "$job/gen" "$job/gen_mem" "$job/gen_offcpu"
     fi
     chmod -R g+rwX "$job" 2>/dev/null
 
@@ -289,7 +337,7 @@ process_job() {
     fi
 }
 
-# ---------------- 上传的符号目录 ----------------
+# ---------------- 上传的符号表 ----------------
 
 # 删除目录：rootfs 中可能有只读目录，先加上写权限（chmod -R 不跟随符号链接）
 remove_dir() {
@@ -298,25 +346,43 @@ remove_dir() {
     rm -rf "$1"
 }
 
-# 在解压目录中找 rootfs 根目录：优先找名为 rootfs_partition_unstripped 的目录，
-# 否则找含 usr/ 或 lib/ 的目录（解压目录本身，或逐层进入唯一的子目录）
-find_rootfs() {
-    local top=$1 d i
-    d=$(find "$top" -maxdepth 4 -type d -name rootfs_partition_unstripped -printf '%d %p\n' 2>/dev/null |
-        sort -n | head -n 1 | cut -d' ' -f2-)
-    [ -n "$d" ] && { echo "$d"; return 0; }
-    d=$top
-    for i in 1 2 3 4; do
-        { [ -d "$d/usr" ] || [ -d "$d/lib" ]; } && { echo "$d"; return 0; }
-        [ "$(find "$d" -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ] || return 1
-        d=$(find "$d" -mindepth 1 -maxdepth 1 -type d)
-        [ -n "$d" ] || return 1
-    done
-    return 1
+# 已上传符号表（目录存在且根目录有 .perf-syms）
+has_syms() { [ -f "$SYMFS_DIR/.perf-syms" ]; }
+
+# 生成火焰图用的符号目录：上传的符号表，没有时用空目录（gen_flame.sh 只解析内核函数名）
+job_symfs() {
+    if has_syms; then
+        echo "$SYMFS_DIR"
+    else
+        mkdir -p "$NO_SYMS"
+        echo "$NO_SYMS"
+    fi
+}
+
+# 在解压目录中找符号表根目录（export_syms.sh 生成的包，根目录有 .perf-syms，一般是 rootfs_syms/）
+find_syms_root() {
+    find "$1" -maxdepth 4 -type f -name .perf-syms -printf '%d %h\n' 2>/dev/null |
+        sort -n | head -n 1 | cut -d' ' -f2- | grep .
+}
+
+# 旧版上传的符号目录（<数据目录>/symfs/rootfs_partition_unstripped）：是符号表时改名沿用，否则删除
+migrate_symfs() {
+    local old="$SYMFS_STATE/rootfs_partition_unstripped"
+    [ "$old" != "$SYMFS_DIR" ] || return 0
+    [ -e "$old" ] || [ -L "$old" ] || return 0
+    if [ -f "$old/.perf-syms" ] && [ ! -e "$SYMFS_DIR" ]; then
+        mv "$old" "$SYMFS_DIR" && json_update "$SYMFS_STATE/status.json" merge dir="$SYMFS_DIR" &&
+            log "符号表：$old 改名为 $SYMFS_DIR"
+        return 0
+    fi
+    log "符号表：删除旧版上传的符号目录 $old（网页只接受符号表包）"
+    remove_dir "$old"
+    has_syms || json_update "$SYMFS_STATE/status.json" reset state=none dir="$SYMFS_DIR" removed="$(now)" \
+        error="旧版上传的符号目录（rootfs_partition_unstripped）已删除，请上传 G4 编译生成的符号表包 <rootfs>.syms.tar.gz"
 }
 
 symfs_fail() {
-    log "符号目录：$1"
+    log "符号表：$1"
     json_update "$SYMFS_STATE/status.json" merge busy= error="$1"
 }
 
@@ -326,12 +392,12 @@ symfs_add() {
     name=$(json_get "$req/meta.json" name)
     size=$(json_get "$req/meta.json" size)
     uploaded=$(json_get "$req/meta.json" uploaded)
-    log "符号目录：添加 $name"
+    log "符号表：添加 $name"
     json_update "$SYMFS_STATE/status.json" merge busy="正在解压 $name" error=
 
     local err
-    # rootfs 里有符号链接、硬链接，/dev 下可能有设备文件（普通用户不能创建，解压时跳过）
-    if ! err=$(check_archive "$req/upload.tar.gz" "$MAX_SYMFS_EXTRACT_MB" "-dlhD"); then
+    # 符号表包里只有目录、.sym 文件和指向 .sym 的符号链接
+    if ! err=$(check_archive "$req/upload.tar.gz" "$MAX_SYMFS_EXTRACT_MB" "-dl"); then
         symfs_fail "添加 $name 失败：$err"
         return
     fi
@@ -342,13 +408,13 @@ symfs_add() {
     stage=$(mktemp -d "$parent/.symfs-new.XXXXXX") || { symfs_fail "添加 $name 失败：无法在 $parent 创建临时目录"; return; }
 
     # GNU tar（非 root）不恢复属主；指向绝对路径或含 .. 的符号链接先建占位文件、最后才创建，
-    # 不会经由链接把文件写到解压目录之外。设备文件创建失败（Cannot mknod）不算失败
+    # 不会经由链接把文件写到解压目录之外
     local errf rc=0
     errf=$(mktemp)
     LC_ALL=C tar -xzf "$req/upload.tar.gz" -C "$stage" --no-same-owner 2> "$errf" || rc=$?
-    err=$(grep -v -e 'Cannot mknod' -e 'Exiting with failure status' "$errf" | tail -n 3 | tr '\n' ' ')
+    err=$(tail -n 3 "$errf" | tr '\n' ' ')
     rm -f "$errf"
-    if [ "$rc" -ne 0 ] && [ -n "$err" ]; then
+    if [ "$rc" -ne 0 ]; then
         remove_dir "$stage"
         symfs_fail "添加 $name 失败：解压出错 $err"
         return
@@ -356,9 +422,9 @@ symfs_add() {
     chmod -R u+rwX,go+rX "$stage" 2>/dev/null
 
     local root
-    if ! root=$(find_rootfs "$stage"); then
+    if ! root=$(find_syms_root "$stage"); then
         remove_dir "$stage"
-        symfs_fail "添加 $name 失败：压缩包中找不到 rootfs 目录（应为 rootfs_partition_unstripped 目录，内有 usr/、lib/ 等）"
+        symfs_fail "添加 $name 失败：不是符号表包（找不到 .perf-syms）。请上传 G4 编译生成的 G4_Builder/symbols/<rootfs>.syms.tar.gz"
         return
     fi
 
@@ -389,11 +455,11 @@ symfs_add() {
     mb=$(du -sm "$SYMFS_DIR" | cut -f1)
     json_update "$SYMFS_STATE/status.json" reset state=ready name="$name" size="$size" uploaded="$uploaded" \
         installed="$(now)" files="$files" mb="$mb" dir="$SYMFS_DIR"
-    log "符号目录：已就绪 $SYMFS_DIR（$files 个文件，$mb MB）"
+    log "符号表：已就绪 $SYMFS_DIR（$files 个文件，$mb MB）"
 }
 
 symfs_delete() {
-    log "符号目录：删除 $SYMFS_DIR"
+    log "符号表：删除 $SYMFS_DIR"
     json_update "$SYMFS_STATE/status.json" merge busy="正在删除" error=
     remove_dir "$SYMFS_DIR"
     if [ -e "$SYMFS_DIR" ]; then
@@ -456,13 +522,14 @@ main() {
             finished="$(date '+%Y-%m-%d %H:%M:%S')"
     done
 
-    # 上次被中断的符号目录操作
+    # 上次被中断的符号表操作
     if grep -qs '"busy": "[^"]' "$SYMFS_STATE/status.json"; then
         symfs_fail "上次操作被中断（worker 退出），请重新操作"
     fi
+    migrate_symfs
 
     # 处理排队任务（按 ID 即上传时间顺序），处理期间新上传的也会被处理；
-    # 每个任务开始前先处理符号目录的添加/删除请求
+    # 每个任务开始前先处理符号表的添加/删除请求
     local id
     while :; do
         process_symfs_requests

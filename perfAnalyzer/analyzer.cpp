@@ -4,6 +4,7 @@
 #include "symbol_rules.h"
 
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -14,6 +15,8 @@ using namespace std;
 void Analyzer::run()
 {
 	aggregate();
+	if (opt.offcpu)
+		collectLockWaits();
 	printHeader();
 	printQuality();
 	printOverview();
@@ -195,10 +198,18 @@ vector<pair<string, double>> Analyzer::byThread(const set<string>& targets) cons
 
 void Analyzer::printHeader() const
 {
-	cout << "# perf 采样数据分析报告\n\n";
+	cout << (opt.offcpu ? "# off-CPU 等待分析报告\n\n" : "# perf 采样数据分析报告\n\n");
+	if (!opt.platform.empty())
+		cout << "- 平台：" << opt.platform << "\n";
+	if (!opt.symfs.empty())
+		cout << "- 符号目录：" << opt.symfs << "\n";
 	cout << "- 输入文件：" << opt.input << "（" << ds.inputFormat << "）\n";
 	if (!ds.event.empty())
 		cout << "- 采样事件：" << ds.event << "\n";
+	if (opt.offcpu)
+		cout << "- off-CPU 模式：每个调用栈按线程这次离开 CPU 到再回到 CPU 的时长计权重（微秒），下文的“样本数”“占比”"
+				"都指等待时间，不是 CPU 时间；只统计带调用栈的切换（-C N 时每 N 次切换 1 次）。"
+				"空闲线程等待事件（select/poll/nanosleep/条件变量）也会占很大比例，重点看锁、IO、缺页等不该等的位置\n";
 	if (!opt.comm.empty())
 		cout << "- 只分析线程：" << opt.comm << "\n";
 	cout << "\n";
@@ -209,7 +220,9 @@ void Analyzer::printQuality() const
 	cout << "## 一、数据质量检查\n\n";
 	vector<string> issues;
 
-	if (W < 300)
+	if (opt.offcpu)
+		; // 权重是微秒，不是样本个数
+	else if (W < 300)
 		issues.push_back("样本数只有 " + numStr(W) +
 						 " 个，统计意义很弱，小于 2% 的项基本可视为噪声。建议提高采样频率（-F "
 						 "199）、延长采集时间，并在业务繁忙时采集。");
@@ -221,8 +234,11 @@ void Analyzer::printQuality() const
 	map<string, double> unresolvedBy;
 	for (const auto& s : ds.stacks)
 	{
-		const string& leaf = nm(s.f.back());
-		if (isUnresolved(leaf) && !isAddrFrame(leaf) && !s.k.back())
+		size_t li = opt.offcpu ? (size_t)innermostUser(s) : s.f.size() - 1;
+		if (li == 0)
+			continue;
+		const string& leaf = nm(s.f[li]);
+		if (isUnresolved(leaf) && !isAddrFrame(leaf) && !s.k[li])
 		{
 			unresolvedLeaf += s.w;
 			unresolvedBy[leaf] += s.w;
@@ -341,9 +357,14 @@ void Analyzer::printOverview() const
 {
 	cout << "## 二、整体概况\n\n";
 	cout << "| 指标 | 数值 |\n| --- | --- |\n";
-	cout << "| 样本数 | " << numStr(W) << " |\n";
+	if (opt.offcpu)
+		cout << "| off-CPU 时间（带调用栈的切换） | " << numStr(W / 1e6, 1) << " 秒 |\n";
+	else
+		cout << "| 样本数 | " << numStr(W) << " |\n";
 	double cpuSec = -1;
-	if (ds.periodIsNs && ds.periodSum > 0)
+	if (opt.offcpu)
+		; // 权重是等待时间，没有 CPU 时间
+	else if (ds.periodIsNs && ds.periodSum > 0)
 		cpuSec = ds.periodSum / 1e9;
 	else if (opt.freq > 0)
 		cpuSec = W / opt.freq;
@@ -358,8 +379,11 @@ void Analyzer::printOverview() const
 					: kernelArch == "arm" ? "32 位 ARM"
 										  : "x86_64")
 			 << " |\n";
-	cout << "| 采样点在内核中 | " << pctStr(kernelLeafW, W) << " |\n";
-	cout << "| 处于系统调用中 | " << pctStr(syscallW, W) << " |\n";
+	if (!opt.offcpu) // off-CPU 时采样点都在内核的调度函数里
+	{
+		cout << "| 采样点在内核中 | " << pctStr(kernelLeafW, W) << " |\n";
+		cout << "| 处于系统调用中 | " << pctStr(syscallW, W) << " |\n";
+	}
 	cout << "| 线程数 | " << threadW.size() << " |\n\n";
 
 	if (cpuSec >= 0 && opt.duration > 0 && cpuSec / opt.duration < 0.2)
@@ -368,32 +392,379 @@ void Analyzer::printOverview() const
 	if (cpuSec >= 0 && opt.duration <= 0)
 		cout << "提示：加上 --duration <采集秒数> 可以计算平均 CPU 占用。\n\n";
 
-	if (!syscallWrapperW.empty())
+	if (!opt.offcpu && !syscallWrapperW.empty())   // off-CPU：同一张表在“四、等待位置排行”中
 	{
 		vector<pair<string, double>> v(syscallWrapperW.begin(), syscallWrapperW.end());
 		sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
-		cout << "系统调用按用户态函数分布：\n\n| 函数 | 占全部样本 |\n| --- | --- |\n";
+		cout << (opt.offcpu ? "等待按系统调用的用户态函数分布：\n\n| 函数 | 占 off-CPU |\n| --- | --- |\n"
+							: "系统调用按用户态函数分布：\n\n| 函数 | 占全部样本 |\n| --- | --- |\n");
 		for (size_t i = 0; i < v.size() && i < 8; i++)
 			cout << "| " << pretty(v[i].first) << " | " << pctStr(v[i].second, W) << " |\n";
 		cout << "\n";
 	}
+	if (opt.offcpu)
+	{
+		printWaitReasons();
+		printLockWaits();
+	}
+}
+
+// 用户态函数名前缀 -> 等待类型；从采样点往调用者方向找，最靠近采样点的 pthread 函数决定类型
+// （条件变量被唤醒后重新加互斥锁时，采样点在加锁函数里，算互斥锁等待）
+static const char* lockKindOf(const string& fn)
+{
+	static const pair<const char*, const char*> rules[] = {
+		{"__lll_lock_wait", "互斥锁"},			 // 含 __lll_lock_wait_private（libc 内部锁：malloc、stdio 等）
+		{"__lll_timedlock_wait", "互斥锁"},
+		{"__pthread_mutex_", "互斥锁"},
+		{"pthread_mutex_", "互斥锁"},
+		{"__GI___pthread_mutex", "互斥锁"},
+		{"__pthread_rwlock_", "读写锁"},
+		{"pthread_rwlock_", "读写锁"},
+		{"__GI___pthread_rwlock", "读写锁"},
+		{"__pthread_cond_", "条件变量"},
+		{"pthread_cond_", "条件变量"},
+		{"__condvar_", "条件变量"},
+		{"do_futex_wait", "信号量"},
+		{"__new_sem_wait", "信号量"},
+		{"sem_wait", "信号量"},
+		{"sem_timedwait", "信号量"},
+		{"sem_clockwait", "信号量"},
+	};
+	for (const auto& r : rules)
+		if (fn.compare(0, strlen(r.first), r.first) == 0)
+			return r.second;
+	return nullptr;
+}
+
+// 锁的实现函数（找调用点时跳过）
+static bool isLockImpl(const string& fn)
+{
+	const char* k = lockKindOf(fn);
+	return k != nullptr || fn.compare(0, 5, "lll_") == 0;
+}
+
+void Analyzer::collectLockWaits()
+{
+	map<string, LockSite> sites;
+	for (const auto& s : ds.stacks)
+	{
+		bool futex = false;
+		for (size_t i = 1; i < s.f.size(); i++)
+			if (s.k[i] && (nm(s.f[i]).compare(0, 6, "futex_") == 0 || nm(s.f[i]).compare(0, 8, "do_futex") == 0))
+			{
+				futex = true;
+				break;
+			}
+		if (!futex)
+			continue;
+		futexW += s.w;
+		const char* kind = nullptr;
+		size_t at = 0;
+		for (size_t i = s.f.size() - 1; i >= 1 && kind == nullptr; i--)
+			if (!s.k[i])
+			{
+				kind = lockKindOf(stripVersion(nm(s.f[i])));
+				at = i;
+			}
+		string k = kind != nullptr ? kind : "未识别（用户态栈中没有 pthread 函数）";
+		lockKindW[k] += s.w;
+		if (kind == nullptr || (string(kind) != "互斥锁" && string(kind) != "读写锁"))
+			continue;
+		// 调用点：越过所有锁实现函数（以及 pthread_cond_wait 自己）后的两层
+		size_t from = at;
+		while (from >= 1 && !s.k[from] && isLockImpl(stripVersion(nm(s.f[from]))))
+			from--;
+		string site;
+		for (size_t i = from, n = 0; i >= 1 && n < 2; i--, n++)
+			site += (site.empty() ? "" : " ← ") + pretty(nm(s.f[i]), 60);
+		if (site.empty())
+			site = "（没有调用者帧）";
+		LockSite& ls = sites[string(kind) + "\t" + site];
+		ls.kind = kind;
+		ls.site = site;
+		ls.w += s.w;
+		ls.threads[nm(s.f[0])] += s.w;
+	}
+	for (auto& p : sites)
+		lockSites.push_back(p.second);
+	sort(lockSites.begin(), lockSites.end(), [](const LockSite& a, const LockSite& b) { return a.w > b.w; });
+}
+
+void Analyzer::printLockWaits() const
+{
+	cout << "### 锁和同步等待\n\n";
+	if (futexW <= 0)
+	{
+		cout << "带调用栈的切换中没有 futex 等待（没有 pthread 锁、条件变量、信号量等待）。\n\n";
+		return;
+	}
+	cout << "内核栈为 futex 等待的时间共 " << numStr(futexW / 1e6, 2) << " 秒（占 off-CPU 时间 " << pctStr(futexW, W)
+		 << "），按用户态 pthread 函数区分：\n\n| 类型 | 等待时间（秒） | 占 futex 等待 |\n| --- | --- | --- |\n";
+	vector<pair<string, double>> v(lockKindW.begin(), lockKindW.end());
+	sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
+	for (auto& k : v)
+		cout << "| " << k.first << " | " << numStr(k.second / 1e6, 2) << " | " << pctStr(k.second, futexW) << " |\n";
+	cout << "\n";
+	auto un = lockKindW.find("未识别（用户态栈中没有 pthread 函数）");
+	if (un != lockKindW.end() && un->second / futexW > 0.5)
+		cout << "大部分 futex 等待认不出类型：采样点所在的 libpthread 没有解析出函数名。互斥锁的等待在 libpthread "
+				"的内部函数 __lll_lock_wait 中，只有带 .symtab 的 libpthread 才能认出，请在网页上传 "
+				"rootfs_partition_unstripped（或用 --symfs 指定）。\n\n";
+	cout << "条件变量、信号量的等待多数是线程空闲等任务，属于正常；互斥锁、读写锁的等待是锁竞争，"
+			"等待期间线程有活要干却干不了。\n\n";
+	if (lockSites.empty())
+	{
+		cout << "没有互斥锁、读写锁的等待。\n\n";
+		return;
+	}
+	cout << "互斥锁、读写锁等待按调用点（加锁函数的调用者 ← 再上一层）：\n\n"
+			"| 类型 | 调用点 | 等待时间（秒） | 占 off-CPU | 主要线程 |\n| --- | --- | --- | --- | --- |\n";
+	for (size_t i = 0; i < lockSites.size() && i < 10; i++)
+	{
+		const LockSite& ls = lockSites[i];
+		vector<pair<string, double>> th(ls.threads.begin(), ls.threads.end());
+		sort(th.begin(), th.end(), [](auto& a, auto& b) { return a.second > b.second; });
+		string ts;
+		for (size_t k = 0; k < th.size() && k < 3; k++)
+			ts += (k ? "、" : "") + th[k].first + "（" + numStr(th[k].second / 1e6, 2) + " 秒）";
+		if (th.size() > 3)
+			ts += " 等 " + to_string(th.size()) + " 个";
+		cout << "| " << ls.kind << " | " << ls.site << " | " << numStr(ls.w / 1e6, 2) << " | " << pctStr(ls.w, W)
+			 << " | " << ts << " |\n";
+	}
+	cout << "\n";
+}
+
+// ---- off-CPU：等待原因 ----
+
+static const char* const R_LOCK = "互斥锁/读写锁（锁竞争）";
+static const char* const R_SYNC = "条件变量/信号量（多为空闲等任务）";
+static const char* const R_FUTEX = "futex 等待（用户态函数未识别）";
+static const char* const R_PREEMPT = "被抢占后等 CPU";
+
+// 内核函数名前缀 -> 等待原因，按顺序检查，先命中的优先（与 PerfMonitor 瓶颈报告第 2 节一致）
+struct KernelWaitRule
+{
+	const char* reason;
+	bool blocking; // 线程有活要干却在等（不是空闲等事件）
+	vector<const char*> prefixes;
+};
+static const vector<KernelWaitRule>& kernelWaitRules()
+{
+	static const vector<KernelWaitRule> r = {
+		{R_PREEMPT, true,
+		 {"preempt_schedule", "_cond_resched", "do_work_pending", "slow_work_pending", "__irq_usr", "__irq_svc",
+		  "el1_preempt"}},
+		{"futex", false, {"futex_wait", "futex_wait_queue_me", "do_futex", "futex_lock_pi"}},
+		{"内核锁（mutex/rwsem/semaphore）", true,
+		 {"__mutex_lock", "mutex_lock", "rwsem_down", "down_read", "down_write", "__down", "rt_mutex"}},
+		{"缺页（从磁盘读入页面）", true,
+		 {"do_page_fault", "handle_mm_fault", "filemap_fault", "do_DataAbort", "do_PrefetchAbort", "do_mem_abort"}},
+		{"磁盘/文件 IO", true,
+		 {"io_schedule", "wait_on_page_bit", "__lock_page", "blk_", "submit_bio", "bit_wait_io", "jbd2", "ubifs",
+		  "jffs2", "mmc_", "nfs_", "do_sync", "fsync", "wait_on_buffer"}},
+		{"网络收发", false,
+		 {"sk_wait_data", "skb_recv", "__skb_wait", "wait_for_more_packets", "sock_", "inet_", "tcp_", "udp_",
+		  "unix_", "wait_woken", "sk_stream_wait"}},
+		{"select/poll/epoll 等事件", false, {"do_select", "core_sys_select", "do_sys_poll", "ep_poll", "poll_schedule"}},
+		{"管道", false, {"pipe_wait", "pipe_read", "pipe_write"}},
+		{"POSIX 消息队列", false, {"wq_sleep", "mqueue", "mq_timed"}},
+		{"主动 sleep（nanosleep 等）", false, {"do_nanosleep", "hrtimer_nanosleep", "msleep", "usleep"}},
+		{"等信号/子进程", false, {"do_wait", "sigsuspend", "sys_pause", "sigtimedwait", "do_sigtimedwait"}},
+	};
+	return r;
+}
+
+int Analyzer::innermostUser(const Stack& s) const
+{
+	for (size_t i = s.f.size() - 1; i >= 1; i--)
+		if (!s.k[i])
+			return (int)i;
+	return 0;
+}
+
+string Analyzer::waitReason(const Stack& s, bool* blocking) const
+{
+	if (blocking)
+		*blocking = false;
+	for (const auto& r : kernelWaitRules())
+		for (size_t i = 1; i < s.f.size(); i++)
+		{
+			if (!s.k[i])
+				continue;
+			const string& n = nm(s.f[i]);
+			bool hit = false;
+			for (const char* p : r.prefixes)
+				if (n.compare(0, strlen(p), p) == 0)
+				{
+					hit = true;
+					break;
+				}
+			if (!hit)
+				continue;
+			if (string(r.reason) != "futex")
+			{
+				if (blocking)
+					*blocking = r.blocking;
+				return r.reason;
+			}
+			// futex：按最靠近采样点的 pthread 函数区分
+			for (size_t j = s.f.size() - 1; j >= 1; j--)
+				if (!s.k[j])
+				{
+					const char* k = lockKindOf(stripVersion(nm(s.f[j])));
+					if (k == nullptr)
+						continue;
+					bool lock = string(k) == "互斥锁" || string(k) == "读写锁";
+					if (blocking)
+						*blocking = lock;
+					return lock ? R_LOCK : R_SYNC;
+				}
+			return R_FUTEX;
+		}
+	// 其他：写出离开 CPU 前最后一个非调度内核函数
+	for (size_t i = s.f.size() - 1; i >= 1 && s.k[i]; i--)
+	{
+		const string& n = nm(s.f[i]);
+		if (n == "__schedule" || n == "schedule" || n == "__switch_to" || n == "preempt_schedule_common" ||
+			n.compare(0, 16, "schedule_timeout") == 0 || n.compare(0, 17, "schedule_hrtimeout") == 0)
+			continue;
+		return "其他（" + n + "）";
+	}
+	return "其他";
+}
+
+void Analyzer::printWaitReasons() const
+{
+	map<string, double> r;
+	map<string, bool> blk;
+	for (const auto& s : ds.stacks)
+	{
+		bool b = false;
+		string k = waitReason(s, &b);
+		r[k] += s.w;
+		blk[k] = b;
+	}
+	vector<pair<string, double>> v(r.begin(), r.end());
+	sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
+	int n = opt.switchPeriod;
+	cout << "### 等待原因\n\n按内核栈（离开 CPU 的位置）和用户态 pthread 函数分类；“有活在等”的几类是线程想干活却干不了，"
+			"其余多为线程空闲等事件，时间长不代表有问题。";
+	if (n > 1)
+		cout << "采集时每 " << n << " 次切换记录 1 个调用栈：“等待时间”是这些切换的实际时长之和，"
+				"“全部切换估算”按 " << n << " 倍还原，与瓶颈报告第 2 节的 off-CPU 秒数相同。";
+	cout << "\n\n" << (n > 1 ? "| 原因 | 等待时间（秒） | 全部切换估算（秒） | 占 off-CPU | 有活在等 |\n| --- | --- | --- | --- | --- |\n"
+						   : "| 原因 | 等待时间（秒） | 占 off-CPU | 有活在等 |\n| --- | --- | --- | --- |\n");
+	for (auto& p : v)
+	{
+		cout << "| " << p.first << " | " << numStr(p.second / 1e6, 2) << " | ";
+		if (n > 1)
+			cout << numStr(p.second * n / 1e6, 1) << " | ";
+		cout << pctStr(p.second, W) << " | " << (blk[p.first] ? "是" : "") << " |\n";
+	}
+	cout << "\n";
+}
+
+// off-CPU 的线程表：按“有活在等”的时间排序（空闲线程都睡满整个窗口，按全部等待时间排看不出东西）；
+// 有 PerfMonitor 的 raw/offcpu.txt 时加上全部切换的精确睡眠/被抢占时间（T 行，tid 的名字取自 snap_end/threads）
+void Analyzer::printOffcpuThreads(const std::function<string(const string&)>& topFuncs) const
+{
+	map<string, double> blockW;
+	for (const auto& s : ds.stacks)
+	{
+		bool b = false;
+		waitReason(s, &b);
+		if (b)
+			blockW[nm(s.f[0])] += s.w;
+	}
+	map<string, pair<double, double>> exact;   // 线程名 -> 全部切换的睡眠、被抢占微秒
+	if (!opt.offcpuTotals.empty())
+	{
+		string dir = opt.offcpuTotals.substr(0, opt.offcpuTotals.find_last_of('/') + 1);
+		map<string, string> names;
+		for (const char* snap : {"snap_start/threads", "snap_end/threads"})
+		{
+			ifstream f(dir + snap);
+			string l;
+			while (getline(f, l))
+			{
+				istringstream is(l);
+				string tid, name;
+				if (is >> tid >> name)
+					names[tid] = name;
+			}
+		}
+		ifstream f(opt.offcpuTotals);
+		string l;
+		while (getline(f, l))
+		{
+			istringstream is(l);
+			string t, tid;
+			double sleeps = 0, sleepUs = 0, maxSleep = 0, maxAt = 0, preempts = 0, preemptUs = 0;
+			if (!(is >> t >> tid >> sleeps >> sleepUs >> maxSleep >> maxAt >> preempts >> preemptUs) || t != "T")
+				continue;
+			auto it = names.find(tid);
+			if (it == names.end())
+				continue;   // 窗口内退出的子进程（sh、cp 等）
+			exact[it->second].first += sleepUs;
+			exact[it->second].second += preemptUs;
+		}
+	}
+	bool hasExact = !exact.empty();
+	// 有活在等的时间太少（例如只有几次被抢占）时不按它排序；单个线程少于 10 ms 记为没有
+	const double BLOCK_SORT_MIN_US = 0.5e6, BLOCK_ROW_MIN_US = 10e3;
+	double blockTotal = 0;
+	for (auto it = blockW.begin(); it != blockW.end();)
+		if (it->second < BLOCK_ROW_MIN_US)
+			it = blockW.erase(it);
+		else
+			blockTotal += (it++)->second;
+	if (blockTotal < BLOCK_SORT_MIN_US)
+		blockW.clear();
+	vector<pair<string, double>> v(threadW.begin(), threadW.end());
+	sort(v.begin(), v.end(), [&](auto& a, auto& b) {
+		double ba = blockW.count(a.first) ? blockW.at(a.first) : 0, bb = blockW.count(b.first) ? blockW.at(b.first) : 0;
+		return ba != bb ? ba > bb : a.second > b.second;
+	});
+	cout << (!blockW.empty() ? "按“有活在等”（锁竞争、内核锁、IO、缺页、被抢占后等 CPU）的时间排序；"
+							 : "“有活在等”（锁竞争、内核锁、IO、缺页、被抢占后等 CPU）合计不到 0.5 秒，下表按全部等待时间排序；")
+		 << "空闲线程等事件、定时 sleep 的时间见上面的等待原因表。时间只统计带调用栈的切换"
+		 << (hasExact ? "，“全部切换”两列是 PerfMonitor 记录的每次切出/切回的精确时间（同瓶颈报告第 2、4 节）" : "") << "。\n\n";
+	cout << "| 线程 | 有活在等（秒） | 全部等待（秒） | 占 off-CPU |"
+		 << (hasExact ? " 全部切换：睡眠（秒） | 全部切换：被抢占（秒） |" : "") << " 主要业务函数（累计占全部等待时间） |\n"
+		 << "| --- | --- | --- | --- |" << (hasExact ? " --- | --- |" : "") << " --- |\n";
+	int shown = 0;
+	for (auto& t : v)
+	{
+		double b = blockW.count(t.first) ? blockW.at(t.first) : 0;
+		if ((b <= 0 && t.second / W * 100 < 0.5) || shown >= 20)   // b > 0：有活在等 >= 10 ms
+			continue;
+		shown++;
+		cout << "| " << t.first << " | " << (b > 0 ? numStr(b / 1e6, 2) : string("—")) << " | " << numStr(t.second / 1e6, 1)
+			 << " | " << pctStr(t.second, W) << " |";
+		if (hasExact)
+		{
+			auto e = exact.find(t.first);
+			if (e == exact.end())
+				cout << " — | — |";
+			else
+				cout << " " << numStr(e->second.first / 1e6, 1) << " | " << numStr(e->second.second / 1e6, 2) << " |";
+		}
+		cout << " " << topFuncs(t.first) << " |\n";
+	}
+	cout << "\n";
 }
 
 void Analyzer::printThreads() const
 {
 	cout << "## 三、线程分布\n\n";
-	vector<pair<string, double>> v(threadW.begin(), threadW.end());
-	sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
-	cout << "| 线程 | 占比 | 主要业务函数（累计占全部样本） |\n| --- | --- | --- |\n";
-	for (auto& t : v)
-	{
-		if (t.second / W * 100 < 0.5)
-			continue;
-		// 该线程内累计占比最高的几个业务函数
+	// 该线程内累计占比最高的几个业务函数
+	auto topFuncs = [this](const string& thread) {
 		map<int, double> inc;
 		for (const auto& s : ds.stacks)
 		{
-			if (nm(s.f[0]) != t.first)
+			if (nm(s.f[0]) != thread)
 				continue;
 			set<int> seen;
 			for (size_t i = 1; i < s.f.size(); i++)
@@ -408,15 +779,29 @@ void Analyzer::printThreads() const
 		{
 			if (shown >= 3)
 				break;
-			const string& n = nm(p.first);
 			if (isEntry(p.first))
 				continue;
-			tops += (tops.empty() ? "" : "；") + pretty(n, 60) + " " + pctStr(p.second, W);
+			tops += (tops.empty() ? "" : "；") + pretty(nm(p.first), 60) + " " + pctStr(p.second, W);
 			shown++;
 		}
-		cout << "| " << t.first << " | " << pctStr(t.second, W) << " | " << (tops.empty() ? "—" : tops) << " |\n";
+		return tops.empty() ? string("—") : tops;
+	};
+	if (opt.offcpu)
+		printOffcpuThreads(topFuncs);
+	else
+	{
+		vector<pair<string, double>> v(threadW.begin(), threadW.end());
+		sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
+		cout << "| 线程 | 占比 | 主要业务函数（累计占全部样本） |\n| --- | --- | --- |\n";
+		for (auto& t : v)
+		{
+			if (t.second / W * 100 < 0.5)
+				continue;
+			cout << "| " << t.first << " | " << pctStr(t.second, W) << " | " << topFuncs(t.first) << " |\n";
+		}
+		cout << "\n";
 	}
-	cout << "\n";
+	printChildren();
 	if (!entryIds.empty())
 	{
 		cout << "线程入口函数（多数线程的栈底都会经过，不是热点，已在线程分布、调用路径和累计耗时中跳过）：";
@@ -431,7 +816,10 @@ void Analyzer::printThreads() const
 	}
 
 	// 主要线程的最热调用路径
-	cout << "主要线程的最热调用路径（业务函数，从上到下为调用关系）：\n\n";
+	cout << (opt.offcpu ? "主要线程等待最多的调用路径（业务函数，从上到下为调用关系；空闲线程等事件的路径也会出现在这里）：\n\n"
+						: "主要线程的最热调用路径（业务函数，从上到下为调用关系）：\n\n");
+	vector<pair<string, double>> v(threadW.begin(), threadW.end());
+	sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
 	int shownThreads = 0;
 	for (auto& t : v)
 	{
@@ -487,7 +875,8 @@ void Analyzer::printHotPath(const string& thread, double threadWeight) const
 	}
 	if (depth == 0)
 	{
-		cout << "该线程的耗时分散，没有占全部样本 2% 以上的业务调用路径。\n\n";
+		cout << (opt.offcpu ? "该线程的等待分散，没有占全部等待时间 2% 以上的业务调用路径。\n\n"
+							: "该线程的耗时分散，没有占全部样本 2% 以上的业务调用路径。\n\n");
 		return;
 	}
 	cout << "```\n" << lines.str() << "```\n\n";
@@ -495,21 +884,45 @@ void Analyzer::printHotPath(const string& thread, double threadWeight) const
 
 void Analyzer::printTopLists() const
 {
-	cout << "## 四、热点排行\n\n";
+	cout << (opt.offcpu ? "## 四、等待位置排行\n\n" : "## 四、热点排行\n\n");
 	vector<int> ids(N);
 	for (size_t i = 0; i < N; i++)
 		ids[i] = (int)i;
 
-	cout << "### 自身耗时（采样点直接落在该函数）\n\n| 排名 | 函数 | 占比 | 类型 |\n| --- | --- | --- | --- |\n";
-	sort(ids.begin(), ids.end(), [&](int a, int b) { return selfW[a] > selfW[b]; });
-	for (int r = 0, i = 0; i < (int)ids.size() && r < opt.top; i++)
+	if (opt.offcpu)
 	{
-		if (selfW[ids[i]] <= 0)
-			break;
-		cout << "| " << ++r << " | " << pretty(nm(ids[i])) << " | " << pctStr(selfW[ids[i]], W) << " | "
-			 << kindOf(ids[i]) << " |\n";
+		// 采样点都在内核调度函数里，改为统计离开 CPU 时所在的用户态函数（多为系统调用包装函数或 pthread 函数）
+		vector<double> leafU(N, 0);
+		for (const auto& s : ds.stacks)
+		{
+			int i = innermostUser(s);
+			if (i > 0)
+				leafU[s.f[i]] += s.w;
+		}
+		cout << "### 离开 CPU 时所在的用户态函数\n\n| 排名 | 函数 | 占 off-CPU | 类型 |\n| --- | --- | --- | --- |\n";
+		sort(ids.begin(), ids.end(), [&](int a, int b) { return leafU[a] > leafU[b]; });
+		for (int r = 0, i = 0; i < (int)ids.size() && r < opt.top; i++)
+		{
+			if (leafU[ids[i]] <= 0)
+				break;
+			cout << "| " << ++r << " | " << pretty(nm(ids[i])) << " | " << pctStr(leafU[ids[i]], W) << " | "
+				 << kindOf(ids[i]) << " |\n";
+		}
 	}
-	cout << "\n### 累计耗时（包含其调用的函数，只列业务函数）\n\n| 排名 | 函数 | 占比 |\n| --- | --- | --- |\n";
+	else
+	{
+		cout << "### 自身耗时（采样点直接落在该函数）\n\n| 排名 | 函数 | 占比 | 类型 |\n| --- | --- | --- | --- |\n";
+		sort(ids.begin(), ids.end(), [&](int a, int b) { return selfW[a] > selfW[b]; });
+		for (int r = 0, i = 0; i < (int)ids.size() && r < opt.top; i++)
+		{
+			if (selfW[ids[i]] <= 0)
+				break;
+			cout << "| " << ++r << " | " << pretty(nm(ids[i])) << " | " << pctStr(selfW[ids[i]], W) << " | "
+				 << kindOf(ids[i]) << " |\n";
+		}
+	}
+	cout << (opt.offcpu ? "\n### 累计等待（包含其调用的函数，只列业务函数）\n\n| 排名 | 函数 | 占 off-CPU |\n| --- | --- | --- |\n"
+						: "\n### 累计耗时（包含其调用的函数，只列业务函数）\n\n| 排名 | 函数 | 占比 |\n| --- | --- | --- |\n");
 	sort(ids.begin(), ids.end(), [&](int a, int b) { return inclW[a] > inclW[b]; });
 	int printed = 0;
 	for (int r = 0, i = 0; i < (int)ids.size() && r < opt.top; i++)
@@ -568,8 +981,125 @@ void Analyzer::addCallerDetails(Finding& f, const set<string>& targets) const
 
 bool Analyzer::over(double w) const { return W > 0 && 100.0 * w / W >= opt.minPct; }
 
+// ---- off-CPU 规则：只看“有活在等”的等待（锁竞争、内核锁、IO、缺页、被抢占），空闲等待不算问题 ----
+
+static const double OFFCPU_FLAG_US = 500e3; // 带调用栈的切换中某类等待合计 0.5 秒（-C N 时实际约 N 倍）
+
+Finding Analyzer::waitFinding(const string& reason, const string& title) const
+{
+	Finding f;
+	f.title = title;
+	map<string, double> th, callers;
+	for (const auto& s : ds.stacks)
+	{
+		if (waitReason(s) != reason)
+			continue;
+		f.weight += s.w;
+		th[nm(s.f[0])] += s.w;
+		for (size_t i = s.f.size() - 1; i >= 1; i--)
+			if (isApp(s, i) && !isEntry(s.f[i]))
+			{
+				callers[nm(s.f[i])] += s.w;
+				break;
+			}
+	}
+	auto top = [](const map<string, double>& m)
+	{
+		vector<pair<string, double>> v(m.begin(), m.end());
+		sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
+		return v;
+	};
+	f.details.push_back("合计等待 " + numStr(f.weight / 1e6, 2) + " 秒（占 off-CPU " + pctStr(f.weight, W) + "）");
+	auto c = top(callers);
+	for (size_t i = 0; i < c.size() && i < 5; i++)
+		f.details.push_back("业务函数 " + pretty(c[i].first, 90) + "：" + numStr(c[i].second / 1e6, 2) + " 秒");
+	auto t = top(th);
+	if (!t.empty())
+	{
+		string x = "所在线程：";
+		for (size_t i = 0; i < t.size() && i < 4; i++)
+			x += (i ? "、" : "") + t[i].first + " " + numStr(t[i].second / 1e6, 2) + " 秒";
+		f.details.push_back(x);
+	}
+	return f;
+}
+
+void Analyzer::detectOffCpu()
+{
+	auto flagged = [&](double w) { return w >= OFFCPU_FLAG_US || over(w); };
+	// 1. 互斥锁 / 读写锁竞争（按调用点）
+	{
+		double lw = 0;
+		for (auto& ls : lockSites)
+			lw += ls.w;
+		if (flagged(lw))
+		{
+			Finding f;
+			f.title = "锁竞争：线程等待互斥锁 / 读写锁";
+			f.weight = lw;
+			for (size_t i = 0; i < lockSites.size() && i < 5; i++)
+				f.details.push_back(lockSites[i].kind + " " + lockSites[i].site + "：等待 " +
+									numStr(lockSites[i].w / 1e6, 2) + " 秒（" + pctStr(lockSites[i].w, W) + "）");
+			f.advice = "等锁期间线程有活干不了。缩短持锁区（耗时操作、IO、日志、跨线程调用移到锁外），"
+					   "或把一把大锁拆成多把；结合 CPU 火焰图看持锁的一方在锁内做什么。";
+			f.effort = "中";
+			findings.push_back(f);
+		}
+	}
+	// 2. 内核锁
+	{
+		Finding f = waitFinding("内核锁（mutex/rwsem/semaphore）", "等待内核锁（多个线程同时访问同一文件/设备/内存映射）");
+		if (flagged(f.weight))
+		{
+			f.advice = "内核锁竞争常见于多个线程同时读写同一个文件或设备、频繁 mmap/munmap 或改变堆大小（mmap_sem）。"
+					   "看上面的业务函数在做什么系统调用，把并发访问改为由一个线程串行处理，或减少 mmap/munmap。";
+			f.effort = "中";
+			findings.push_back(f);
+		}
+	}
+	// 3. 磁盘/文件 IO
+	{
+		Finding f = waitFinding("磁盘/文件 IO", "等待磁盘/文件 IO");
+		if (flagged(f.weight))
+		{
+			f.advice = "线程在等读写 flash/文件系统（含 fsync、日志落盘）。把文件 IO 移到专门的线程，"
+					   "合并小块写入、减少 fsync 次数；处理消息或定时任务的线程中不要直接写文件。";
+			f.effort = "中";
+			findings.push_back(f);
+		}
+	}
+	// 4. 缺页
+	{
+		Finding f = waitFinding("缺页（从磁盘读入页面）", "缺页时等待从 flash 读入页面");
+		if (flagged(f.weight))
+		{
+			f.advice = "访问的代码或文件映射页不在内存中，要从 flash 读入（内存紧张时页面被回收后再次访问也会这样）。"
+					   "检查可用内存和页缓存回收情况（瓶颈报告第 6 节），减少大文件 mmap，或在启动时预先访问关键数据。";
+			f.effort = "中";
+			findings.push_back(f);
+		}
+	}
+	// 5. 被抢占后等 CPU
+	{
+		Finding f = waitFinding(R_PREEMPT, "被抢占后等待 CPU（CPU 竞争）");
+		if (flagged(f.weight))
+		{
+			f.advice = "线程可以运行但 CPU 被别的线程占着。看 CPU 火焰图和瓶颈报告第 4 节是谁在占 CPU；"
+					   "对时间敏感的线程可以提高优先级，或降低后台线程的优先级。";
+			f.effort = "中";
+			findings.push_back(f);
+		}
+	}
+	sort(findings.begin(), findings.end(), [](const Finding& a, const Finding& b) { return a.weight > b.weight; });
+}
+
 void Analyzer::detect()
 {
+	if (opt.offcpu)
+	{
+		detectOffCpu();
+		return;
+	}
 	// 1. gettid
 	{
 		double w = inclOf({"gettid", "__gettid"});
@@ -849,7 +1379,11 @@ void Analyzer::printFindings() const
 	cout << "## 五、规则检测结果\n\n";
 	if (findings.empty())
 	{
-		cout << "没有命中任何规则（阈值 " << opt.minPct << "%）。\n\n";
+		if (opt.offcpu)
+			cout << "没有发现锁竞争、内核锁、IO、缺页、等 CPU 这类“有活在等”的等待（阈值：带调用栈的切换中合计 "
+				 << numStr(OFFCPU_FLAG_US / 1e6, 1) << " 秒或 " << opt.minPct << "%）。\n\n";
+		else
+			cout << "没有命中任何规则（阈值 " << opt.minPct << "%）。\n\n";
 		return;
 	}
 	int i = 0;
@@ -886,8 +1420,19 @@ void Analyzer::printFindings() const
 void Analyzer::printCaveats() const
 {
 	cout << "## 七、说明\n\n";
-	cout << "- 占比均相对于全部样本；不同规则之间可能有重叠（例如 gettid 同时计入系统调用整体占比）。\n";
-	cout << "- CPU 火焰图只反映占用 CPU 的时间，线程阻塞、等待锁、等待 IO 的时间不会出现在这里。\n";
+	if (opt.offcpu)
+	{
+		cout << "- 占比均相对于全部 off-CPU 时间（带调用栈的切换）；空闲线程等事件、定时 sleep 占大头是正常的。\n";
+		cout << "- off-CPU 只反映线程离开 CPU 的时间，线程占用 CPU 的时间看 CPU 火焰图和热点报告。\n";
+		cout << "- 只有带调用栈的切换计入（-C N 时每 N 次切换 1 次），等待时间是这些切换的实际时长之和，"
+				"不是全部切换的总和；等待原因表的“全部切换估算”按 N 倍还原，线程表的“全部切换”两列是精确值"
+				"（需要 PerfMonitor 结果中的 raw/offcpu.txt）。\n";
+	}
+	else
+	{
+		cout << "- 占比均相对于全部样本；不同规则之间可能有重叠（例如 gettid 同时计入系统调用整体占比）。\n";
+		cout << "- CPU 火焰图只反映占用 CPU 的时间，线程阻塞、等待锁、等待 IO 的时间不会出现在这里。\n";
+	}
 	if (ds.inputFormat == "折叠栈")
 		cout << "- 折叠栈输入中内核函数是按名字启发式识别的；使用 perf script "
 				"输出作为输入可以得到准确的内核/用户态区分。\n";
@@ -927,4 +1472,42 @@ bool Analyzer::writeAddrList(const string& path) const
 		out << r.file << '\t' << r.addr << '\t' << numStr(r.self) << '\t' << numStr(r.incl) << '\n';
 	cerr << "已输出地址清单：" << path << "（" << rows.size() << " 个地址）\n";
 	return true;
+}
+
+// 子进程（--children）：被采集进程 fork 出的子进程，按命令链汇总启动次数和样本
+void Analyzer::printChildren() const
+{
+	if (!opt.children || ds.children.empty())
+		return;
+	vector<pair<string, const ChildStat*>> v;
+	double launches = 0, w = 0;
+	for (auto& c : ds.children)
+	{
+		v.emplace_back(c.first, &c.second);
+		launches += c.second.launches;
+		w += c.second.w;
+	}
+	sort(v.begin(), v.end(), [](auto& a, auto& b)
+		 { return a.second->w != b.second->w ? a.second->w > b.second->w : a.second->launches > b.second->launches; });
+	const string unit = opt.offcpu ? "等待时间" : "样本";
+	cout << "### 子进程（system / popen 等启动的外部命令）\n\n";
+	cout << "采集期间被采集进程启动了 " << (long long)launches << " 个子进程，占全部" << unit << "的 " << pctStr(w, W)
+		 << "。子进程的调用栈（多为动态链接器加载程序、shell 解析命令）已合并，火焰图中显示为"
+			"“启动它的线程 → child process: 命令链 → exec 程序”。\n\n";
+	cout << "| 命令链 | 启动次数 | 占比 | 由哪个线程启动 |\n| --- | --- | --- | --- |\n";
+	for (auto& c : v)
+	{
+		string parents;
+		vector<pair<string, double>> pv(c.second->parents.begin(), c.second->parents.end());
+		sort(pv.begin(), pv.end(), [](auto& a, auto& b) { return a.second > b.second; });
+		for (auto& p : pv)
+			parents += (parents.empty() ? "" : "、") + p.first + "（" + to_string((long long)p.second) + " 次）";
+		string name = c.first.substr(c.first.find(": ") + 2);
+		cout << "| " << name << " | " << (long long)c.second->launches << " | " << pctStr(c.second->w, W) << " | " << parents
+			 << " |\n";
+	}
+	cout << "\n";
+	if (!opt.offcpu && W > 0 && w / W >= 0.2)
+		cout << "子进程占比较高：每次 fork + exec 都要复制页表、加载动态库，在板子上开销很大。"
+				"频繁执行的 cp / cat / rm 等命令可改为直接调用 C 接口（open/read/write、rename、unlink 等）。\n\n";
 }

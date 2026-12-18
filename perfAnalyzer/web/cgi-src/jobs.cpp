@@ -1,6 +1,6 @@
 // jobs.cpp - 任务列表、结果文件、删除任务（jobs.cgi）
 //
-// GET  jobs.cgi?op=list                         所有任务（排队中 + 已处理，新的在前）和上传的符号目录状态
+// GET  jobs.cgi?op=list                         所有任务（排队中 + 已处理，新的在前）和上传的符号表状态
 // GET  jobs.cgi?op=file&id=<id>&name=<文件名>     读取结果文件（只允许白名单中的文件名）
 //                                    [&download=1] 以附件形式下载
 // POST jobs.cgi  {"op":"delete","id":"<id>"}     删除任务（处理中的任务不能删除）
@@ -24,7 +24,7 @@
 #define MAX_UPLOAD_MB 1024
 #endif
 #ifndef MAX_SYMFS_MB
-#define MAX_SYMFS_MB 4096
+#define MAX_SYMFS_MB 256
 #endif
 
 struct OutFile {
@@ -36,11 +36,14 @@ struct OutFile {
 static const OutFile OUT_FILES[] = {
     {"flame.svg", "image/svg+xml"},
     {"flame_mem.svg", "image/svg+xml"},
+    {"flame_offcpu.svg", "image/svg+xml"},
     {"perf_report.md", "text/markdown; charset=utf-8"},
     {"bottleneck_report.md", "text/markdown; charset=utf-8"},
+    {"offcpu_report.md", "text/markdown; charset=utf-8"},
     {"info.txt", "text/plain; charset=utf-8"},
     {"gen_flame.log", "text/plain; charset=utf-8"},
     {"gen_flame_mem.log", "text/plain; charset=utf-8"},
+    {"gen_flame_offcpu.log", "text/plain; charset=utf-8"},
     {"worker.log", "text/plain; charset=utf-8"},
 };
 
@@ -84,7 +87,7 @@ static void opList()
     JsonArray arr;
     for (const auto& it : items)
         arr.addRaw(it.second);
-    // 符号目录状态也一起返回，页面只需轮询这一个接口
+    // 符号表状态也一起返回，页面只需轮询这一个接口
     std::cout << "Status: 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n"
               << "Cache-Control: no-store\r\n\r\n"
               << "{\"jobs\": " << arr.str() << ", \"maxUploadMb\": " << MAX_UPLOAD_MB

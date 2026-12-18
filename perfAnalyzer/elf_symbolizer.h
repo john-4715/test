@@ -20,14 +20,21 @@ struct ElfSymbol
 	uint64_t addr = 0; // 链接地址（ARM Thumb 函数已清除最低位）
 	uint64_t size = 0;
 	std::string name; // 已 demangle 的函数名
+	uint8_t bind = 1; // 0 = LOCAL，1 = GLOBAL，2 = WEAK（同一地址有多个名字时用来选择）
 };
 
 // 一个 ELF 文件的符号表和加载段信息
 class ElfFile
 {
   public:
-	// 读取文件，支持 32/64 位小端 ELF；失败返回 false
-	bool load(const std::string& path);
+	// 读取文件，支持 32/64 位小端 ELF；失败返回 false。
+	// withData 为 true 时额外读入数据符号（STT_OBJECT，.data/.bss 全局变量），
+	// 用于把锁地址解析成全局变量名；默认关闭，不影响函数符号解析的开销
+	bool load(const std::string& path, bool withData = false);
+
+	// 读取符号表文件 <文件>.sym（G4 编译时 export_syms.sh 导出：PT_LOAD 段、函数符号，
+	// 以及 "data" 行的数据符号，用于锁名解析）；失败返回 false
+	bool loadSym(const std::string& path);
 
 	// 文件偏移 -> 链接地址
 	bool offsetToVaddr(uint64_t off, uint64_t& vaddr) const;
@@ -35,8 +42,12 @@ class ElfFile
 	// 按链接地址查找函数，找不到返回 nullptr
 	const ElfSymbol* lookup(uint64_t vaddr) const;
 
+	// 按链接地址查找数据符号（全局/静态变量，需 load(path, true)），找不到返回 nullptr
+	const ElfSymbol* lookupData(uint64_t vaddr) const;
+
 	bool isExecutable() const { return type_ == 2; } // ET_EXEC：非 PIE 程序，运行地址即链接地址
 	bool fromSymtab() const { return fromSymtab_; }	 // false 表示只有动态符号表（被 strip 过）
+	bool fromSymFile() const { return fromSymFile_; } // 来自 .sym 符号表文件
 	size_t symbolCount() const { return syms_.size(); }
 
   private:
@@ -45,9 +56,14 @@ class ElfFile
 		uint64_t offset, filesz, vaddr;
 	};
 	std::vector<Segment> loads_;
-	std::vector<ElfSymbol> syms_; // 按地址排序
+	std::vector<ElfSymbol> syms_; // 函数符号，按地址排序
+	std::vector<ElfSymbol> data_; // 数据符号（全局/静态变量），按地址排序
 	uint16_t type_ = 0;
 	bool fromSymtab_ = false;
+	bool fromSymFile_ = false;
+
+	void sortSymbols();
+	void sortData();
 };
 
 // 一条可执行内存映射
@@ -80,6 +96,15 @@ class Symbolizer
 	// 在指定文件中按链接地址查函数名，offset 为相对函数起始的偏移
 	bool lookupFile(const std::string& path, uint64_t vaddr, std::string& name, uint64_t& offset);
 
+	// 读 ELF 时是否一并读入数据符号（见 ElfFile::load 的 withData）
+	void setLoadData(bool b) { loadData_ = b; }
+
+	// 把锁等数据地址解析成全局/静态变量名。runtimeAddr 为进程内运行时地址，
+	// loadBase 为该文件在 maps 中的最低映射起始（ET_DYN 的加载基址；ET_EXEC 忽略）。
+	// 返回 1 = 解析到变量，0 = 文件内无覆盖该地址的数据符号，-1 = 文件打不开
+	int resolveData(const std::string& path, uint64_t runtimeAddr, uint64_t loadBase, std::string& name,
+					uint64_t& offset);
+
 	size_t mappingCount() const { return mappingCount_; }
 	size_t resolvedFrames() const { return resolved_; }
 	size_t failedFrames() const { return failed_; }
@@ -93,6 +118,7 @@ class Symbolizer
 	std::unordered_map<std::string, std::vector<Mapping>> maps_;	  // 按库路径索引
 	std::unordered_map<std::string, std::unique_ptr<ElfFile>> cache_; // nullptr 表示读取失败
 	size_t mappingCount_ = 0, resolved_ = 0, failed_ = 0;
+	bool loadData_ = false; // getElf 读 ELF 时是否一并读入数据符号
 
 	void addMapping(const Mapping& m);
 	ElfFile* getElf(const std::string& path);

@@ -4,8 +4,9 @@
 # 安装包把部署到另一台 Ubuntu 虚拟机所需的东西打在一起：
 #   perfAnalyzer 工程（perf_analyzer、script/gen_flame.sh、web/ 网页和 worker）、FlameGraph、
 #   主机版 perf 及其依赖库、交叉编译工具链
-# 符号目录（rootfs_partition_unstripped）不打包，部署后在网页上传。
+# 符号表不打包，部署后在网页上传 G4 编译生成的 <rootfs>.syms.tar.gz。
 # 在目标机上解压后执行 sudo ./setup.sh 安装（见 package/README.md）。
+# 安装包里带有卸载脚本：在解压出的目录中执行 sudo ./uninstall.sh。
 #
 # 用法：
 #   ./build_package.sh                              默认内容，输出到 <工程目录>/dist/
@@ -47,6 +48,7 @@ done
 # ---------------------------------------------------------------------------
 # 检查输入
 # ---------------------------------------------------------------------------
+[ -x "$HERE/uninstall.sh" ] || die "找不到 $HERE/uninstall.sh"
 [ -f "$PROJECT_DIR/Makefile" ] && [ -f "$PROJECT_DIR/script/gen_flame.sh" ] && [ -x "$PROJECT_DIR/web/install.sh" ] ||
     die "工程目录不完整：$PROJECT_DIR（需要 Makefile、script/gen_flame.sh、web/install.sh）"
 [ -x "$FLAMEGRAPH/flamegraph.pl" ] || die "找不到 $FLAMEGRAPH/flamegraph.pl"
@@ -89,8 +91,13 @@ tar -C "$(dirname "$FLAMEGRAPH")" -cf - --exclude="$(basename "$FLAMEGRAPH")/.gi
 [ "$(basename "$FLAMEGRAPH")" = FlameGraph ] || mv "$B/src/$(basename "$FLAMEGRAPH")" "$B/src/FlameGraph"
 
 cp "$HERE/setup.sh" "$B/setup.sh"
+# uninstall.sh 中的工具链名称改成本次打包的工具链（--toolchain 时删除）
+tcs=""
+for tc in $TOOLCHAINS; do tcs="$tcs $(basename "$tc")"; done
+[ -n "${tcs# }" ] && sed "s|^TOOLCHAINS=.*|TOOLCHAINS=\"${tcs# }\"|" "$HERE/uninstall.sh" > "$B/uninstall.sh" ||
+    cp "$HERE/uninstall.sh" "$B/uninstall.sh"
 cp "$HERE/README.md" "$B/README.md"
-chmod 755 "$B/setup.sh"
+chmod 755 "$B/setup.sh" "$B/uninstall.sh"
 
 log "复制 perf（$PERF_BIN）和依赖库"
 cp "$PERF_BIN" "$B/perf/perf.bin"
@@ -107,7 +114,9 @@ done
 # ---------------------------------------------------------------------------
 # 清单
 # ---------------------------------------------------------------------------
+VJ=$PROJECT_DIR/web/www/version.json
 {
+    echo "版本:       $(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$VJ")（作者 $(sed -n 's/.*"author": *"\([^"]*\)".*/\1/p' "$VJ")）"
     echo "生成时间:   $(date '+%Y-%m-%d %H:%M:%S')"
     echo "生成环境:   $(lsb_release -ds 2>/dev/null || uname -sr)，$(uname -m)"
     echo "perf:       $("$PERF_BIN" --version 2>&1)（依赖库 $(ls "$B/perf/lib" | wc -l) 个）"
@@ -116,7 +125,7 @@ done
         echo "工具链:     /opt/$(basename "$tc")（$("$gcc" --version 2>/dev/null | head -n 1)）"
     done
     [ -n "$TOOLCHAINS" ] || echo "工具链:     （未打包）"
-    echo "符号目录:   （不打包，在网页上传 rootfs_partition_unstripped）"
+    echo "符号表:     （不打包，在网页上传 G4 编译生成的 <rootfs>.syms.tar.gz）"
 } > "$B/MANIFEST.txt"
 sed 's/^/    /' "$B/MANIFEST.txt"
 
@@ -144,3 +153,4 @@ echo
 echo "在目标机上："
 echo "    sha256sum -c $NAME.tar.gz.sha256"
 echo "    tar -xzf $NAME.tar.gz && cd $NAME && sudo ./setup.sh"
+echo "    卸载：cd $NAME && sudo ./uninstall.sh"

@@ -5,9 +5,12 @@
 #include "symbol_rules.h"
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using namespace std;
@@ -125,6 +128,24 @@ void InputParser::addStack(Dataset& ds, const string& comm, vector<Frame>& leafF
 	ds.stacks.push_back(std::move(st));
 }
 
+// 行首 "comm [pid/]tid [cpu] time:" 中的线程号和时间（秒）；不是这种格式时返回 false
+static bool headTidTime(const vector<string>& tok, int ts, int& tid, double& t)
+{
+	if (ts < 1)
+		return false;
+	int p = ts - 1;
+	if (p >= 1 && tok[p].size() > 2 && tok[p][0] == '[')
+		p--;
+	const string& id = tok[p];
+	size_t slash = id.find('/');
+	string s = slash == string::npos ? id : id.substr(slash + 1);
+	if (s.empty() || s.find_first_not_of("0123456789") != string::npos)
+		return false;
+	tid = atoi(s.c_str());
+	t = atof(tok[ts].c_str());
+	return true;
+}
+
 bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 {
 	string line, comm;
@@ -132,16 +153,168 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 	bool inSample = false;
 	int curPid = -1;
 	double period = 0;
+
+	// off-CPU 模式：上下文切换样本（切出时记录调用栈）和同一次切换的 PERF_RECORD_SWITCH OUT 时间相同，
+	// 到该线程下一条 IN 记录为止就是这次离开 CPU 的时长；没有样本的切换（-c N）不计入
+	const double PAIR_SEC = 0.002;
+	struct Pending
+	{
+		string comm;
+		vector<Frame> frames;
+		double t = -1;
+	};
+	unordered_map<int, Pending> sampleOf;   // 线程 -> 还没对上切换记录的样本
+	unordered_map<int, Pending> outOf;      // 线程 -> 已切出、带调用栈的样本（t = 切出时间）
+	unordered_map<int, double> outAt;       // 线程 -> 切出时间（没有调用栈的切换也记录）
+	int curTid = -1;
+	double curT = 0, lastT = 0;
+
+	// --children：被采集进程 fork 出的子进程（system/popen 启动的 sh、cp 等）。
+	// 子进程的调用栈多是动态链接器加载程序，意义不大，按“启动它的线程;child process: 命令链;exec 命令”合并
+	struct Child
+	{
+		string parent;			  // 启动它的线程名（嵌套时为最初的那个线程）
+		vector<string> chain;	  // 依次 exec 的程序名
+		map<string, double> phase; // 阶段（exec 的程序 / fork 后 exec 前）-> 样本数
+	};
+	vector<Child> kids;
+	unordered_map<int, int> kidOfPid;	 // 进程号 -> kids 下标（进程号复用时指向最新的）
+	unordered_map<int, int> pidOfTid;	 // 线程号 -> 进程号（FORK/COMM 事件得到）
+	unordered_map<int, string> commOfTid; // 线程号 -> 线程名
+	auto kidOf = [&](int tid, int pid) -> Child*
+	{
+		if (pid < 0)
+		{
+			auto p = pidOfTid.find(tid);
+			pid = p != pidOfTid.end() ? p->second : tid;
+		}
+		auto k = kidOfPid.find(pid);
+		return k == kidOfPid.end() ? nullptr : &kids[k->second];
+	};
+	// "name:pid/tid"（COMM 事件末尾）
+	auto parseNamePidTid = [](const string& t, string& name, int& pid, int& tid)
+	{
+		size_t c = t.rfind(':'), sl = t.rfind('/');
+		if (c == string::npos || sl == string::npos || sl < c)
+			return false;
+		name = t.substr(0, c);
+		pid = atoi(t.substr(c + 1, sl - c - 1).c_str());
+		tid = atoi(t.substr(sl + 1).c_str());
+		return true;
+	};
+	auto taskRecord = [&](const string& l)
+	{
+		size_t p = l.find("PERF_RECORD_FORK(");
+		if (p != string::npos)
+		{
+			int cp = 0, ct = 0, pp = 0, pt = 0;
+			if (sscanf(l.c_str() + p, "PERF_RECORD_FORK(%d:%d):(%d:%d)", &cp, &ct, &pp, &pt) != 4)
+				return;
+			ds.childrenTracked = true;
+			pidOfTid[ct] = cp;
+			if (cp == pp)
+			{ // 新线程
+				auto c = commOfTid.find(pt);
+				if (c != commOfTid.end())
+					commOfTid[ct] = c->second;
+				return;
+			}
+			Child k;
+			if (Child* par = kidOf(pt, pp))
+			{ // 子进程再 fork：沿用最初的线程和已有的命令链
+				k.parent = par->parent;
+				k.chain = par->chain;
+			}
+			else
+			{
+				auto c = commOfTid.find(pt);
+				if (c != commOfTid.end())
+					k.parent = c->second;
+				else
+				{ // 行首是父线程名
+					size_t e = l.find_first_not_of(" \t");
+					vector<string> tok = splitWs(l.substr(e == string::npos ? 0 : e));
+					k.parent = tok.empty() ? "[unknown-comm]" : tok[0];
+				}
+			}
+			kidOfPid[cp] = (int)kids.size();
+			kids.push_back(std::move(k));
+			return;
+		}
+		p = l.find("PERF_RECORD_COMM");
+		if (p == string::npos)
+			return;
+		size_t c = l.find(": ", p);
+		if (c == string::npos)
+			return;
+		string name;
+		int pid = 0, tid = 0;
+		if (!parseNamePidTid(trim(l.substr(c + 2)), name, pid, tid))
+			return;
+		pidOfTid[tid] = pid;
+		commOfTid[tid] = name;
+		if (l.compare(p, 21, "PERF_RECORD_COMM exec") == 0)
+			if (Child* k = kidOf(tid, pid))
+				k->chain.push_back(name);
+	};
+
 	auto flush = [&]()
 	{
-		if (inSample)
+		if (inSample && opt_.offcpu)
 		{
-			addStack(ds, comm, frames, 1.0);
+			auto o = outAt.find(curTid);
+			if (o != outAt.end() && !outOf.count(curTid) && fabs(curT - o->second) <= PAIR_SEC)
+				outOf[curTid] = Pending{ comm, frames, o->second };   // 切换记录在样本之前
+			else
+				sampleOf[curTid] = Pending{ comm, frames, curT };
+		}
+		else if (inSample)
+		{
+			Child* k = opt_.children ? kidOf(curTid, curPid) : nullptr;
+			if (k)
+				k->phase[k->chain.empty() ? "fork (before exec)" : "exec " + k->chain.back()] += 1.0;
+			else
+				addStack(ds, comm, frames, 1.0);
 			ds.periodSum += period;
 		}
 		frames.clear();
 		inSample = false;
 		period = 0;
+	};
+	auto switchRecord = [&](const string& l)
+	{
+		vector<string> tok = splitWs(l);
+		int ts = -1;
+		for (int i = 0; i < (int)tok.size(); i++)
+			if (isTimestampTok(tok[i]))
+			{
+				ts = i;
+				break;
+			}
+		int tid = -1;
+		double t = 0;
+		if (!headTidTime(tok, ts, tid, t) || tid == 0)
+			return;
+		if (t > lastT)
+			lastT = t;
+		bool out = l.find(" OUT") != string::npos;
+		if (out)
+		{
+			outAt[tid] = t;
+			outOf.erase(tid);
+			auto s = sampleOf.find(tid);
+			if (s != sampleOf.end() && fabs(t - s->second.t) <= PAIR_SEC)
+				outOf[tid] = Pending{ s->second.comm, std::move(s->second.frames), t };
+			sampleOf.erase(tid);
+			return;
+		}
+		auto o = outOf.find(tid);
+		if (o != outOf.end())
+		{
+			addStack(ds, o->second.comm, o->second.frames, (t - o->second.t) * 1e6);
+			outOf.erase(o);
+		}
+		outAt.erase(tid);
 	};
 	while (getline(in, line))
 	{
@@ -187,7 +360,12 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 		if (line.find("PERF_RECORD_") != string::npos)
 		{
 			flush();
-			if (sym_)
+			if (opt_.offcpu && line.find("PERF_RECORD_SWITCH") != string::npos)
+				switchRecord(line);
+			else if (opt_.children && (line.find("PERF_RECORD_FORK") != string::npos ||
+									   line.find("PERF_RECORD_COMM") != string::npos))
+				taskRecord(line);
+			else if (sym_)
 				sym_->parseMmapLine(line);
 			continue;
 		}
@@ -213,6 +391,10 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 			const string& pt = tok[pidIdx];
 			size_t slash = pt.find('/');
 			curPid = slash == string::npos ? -1 : atoi(pt.substr(0, slash).c_str());
+			curTid = atoi(slash == string::npos ? pt.c_str() : pt.substr(slash + 1).c_str());
+			curT = atof(tok[ts].c_str());
+			if (curT > lastT)
+				lastT = curT;
 		}
 		comm.clear();
 		for (int i = 0; i < pidIdx; i++)
@@ -221,6 +403,8 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 				comm += ' ';
 			comm += tok[i];
 		}
+		if (opt_.children && !kidOf(curTid, curPid))
+			commOfTid[curTid] = comm;
 		int ev = ts + 1;
 		if (ev < (int)tok.size() && isNumTok(tok[ev]))
 		{
@@ -237,6 +421,32 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 		inSample = true;
 	}
 	flush();
+	// 子进程：每个进程一条“父线程;child process: 命令链;阶段”，同样的命令链在折叠栈中自然合并
+	for (auto& k : kids)
+	{
+		string chain;
+		for (auto& c : k.chain)
+			chain += (chain.empty() ? "" : " -> ") + c;
+		string label = "child process: " + (chain.empty() ? string("(no exec)") : chain);
+		ChildStat& cs = ds.children[label];
+		cs.launches += 1;
+		cs.parents[k.parent] += 1;
+		for (auto& ph : k.phase)
+		{
+			vector<Frame> fr(2);
+			fr[0].name = ph.first;
+			fr[1].name = label;
+			cs.w += ph.second;
+			addStack(ds, k.parent, fr, ph.second);
+		}
+	}
+	if (opt_.offcpu)
+	{
+		// 采集结束时还没回到 CPU 的线程：算到最后一条记录为止
+		for (auto& o : outOf)
+			addStack(ds, o.second.comm, o.second.frames, (lastT - o.second.t) * 1e6);
+		ds.event = "context-switches（off-CPU 时间，微秒）";
+	}
 	if (contains(ds.event, "cpu-clock") || contains(ds.event, "task-clock"))
 		ds.periodIsNs = true;
 	ds.inputFormat = "perf script";

@@ -1,7 +1,7 @@
 # Makefile for perf_analyzer（多文件版本）
 #
 # 源文件：main.cpp options.cpp string_utils.cpp symbol_rules.cpp dataset.cpp input_parser.cpp analyzer.cpp
-#         elf_symbolizer.cpp addr_resolver.cpp
+#         elf_symbolizer.cpp addr_resolver.cpp report_resolver.cpp
 #
 # 常用命令：
 #   make                    编译（Release）
@@ -17,7 +17,7 @@
 TARGET        := perf_analyzer
 SRCS          := main.cpp options.cpp string_utils.cpp symbol_rules.cpp \
                  dataset.cpp input_parser.cpp analyzer.cpp elf_symbolizer.cpp \
-                 addr_resolver.cpp
+                 addr_resolver.cpp report_resolver.cpp
 BUILD_DIR     := build
 OBJS          := $(addprefix $(BUILD_DIR)/,$(SRCS:.cpp=.o))
 DEBUG_OBJS    := $(addprefix $(BUILD_DIR)/debug/,$(SRCS:.cpp=.o))
@@ -40,6 +40,9 @@ TITLE         ?= ApplicationServices
 FLAMEGRAPH    ?= $(HOME)/FlameGraph
 PERF          ?= perf
 PERF_SCRIPT_FLAGS ?= --force   # 允许读取其他用户的 perf.data（root 下执行时需要）
+PERF_SCRIPT_EXTRA ?=           # off-CPU 数据：--show-switch-events
+ANALYZER_FLAGS ?=              # off-CPU 数据：--offcpu
+FLAME_FLAGS   ?=               # 传给 flamegraph.pl，off-CPU 数据：--colors io --countname us
 OUT_DIR       ?= report
 
 .PHONY: all release debug clean install uninstall report help
@@ -82,16 +85,17 @@ report: release
 	@echo "[1/3] perf script 解析符号..."
 	@KALL=""; [ -f "$(KALLSYMS)" ] && KALL="--kallsyms=$(KALLSYMS)"; \
 	 SYM=""; [ -d "$(SYMFS)" ] && SYM="--symfs=$(SYMFS)"; \
-	 $(PERF) script $(PERF_SCRIPT_FLAGS) --show-mmap-events -i $(DATA) $$SYM $$KALL > $(OUT_DIR)/out.perf 2> $(OUT_DIR)/perf_script.log || \
+	 $(PERF) script $(PERF_SCRIPT_FLAGS) $(PERF_SCRIPT_EXTRA) --show-mmap-events -i $(DATA) $$SYM $$KALL > $(OUT_DIR)/out.perf 2> $(OUT_DIR)/perf_script.log || \
 	 { echo "perf script 失败，详见 $(OUT_DIR)/perf_script.log"; exit 1; }
 	@echo "[2/3] 生成分析报告..."
 	@# --show-mmap-events 提供内存映射，--symfs 让 perf_analyzer 能在符号目录中补解析 perf 没解析出的栈帧
 	@SYM=""; [ -d "$(SYMFS)" ] && SYM="--symfs $(SYMFS)"; \
-	 ./$(TARGET) $(OUT_DIR)/out.perf --duration $(DURATION) $$SYM \
+	 ./$(TARGET) $(OUT_DIR)/out.perf --duration $(DURATION) $$SYM $(ANALYZER_FLAGS) \
+	    --platform "$(PLATFORM_DESC)" \
 	    --folded-out $(OUT_DIR)/out.folded > $(OUT_DIR)/report.md
 	@echo "[3/3] 生成火焰图..."
 	@if [ -x "$(FLAMEGRAPH)/flamegraph.pl" ]; then \
-	    $(FLAMEGRAPH)/flamegraph.pl --title "$(TITLE)" $(OUT_DIR)/out.folded > $(OUT_DIR)/flame.svg; \
+	    $(FLAMEGRAPH)/flamegraph.pl $(FLAME_FLAGS) --title "$(TITLE)" $(OUT_DIR)/out.folded > $(OUT_DIR)/flame.svg; \
 	    echo "火焰图: $(OUT_DIR)/flame.svg"; \
 	 else \
 	    echo "未找到 $(FLAMEGRAPH)/flamegraph.pl，跳过火焰图（可设置 FLAMEGRAPH=路径）"; \

@@ -11,6 +11,8 @@ const TYPE_TEXT = { capture: '采集包', bottleneck: '瓶颈结果' };
 const TAB_FILES = {
   flame: ['flame.svg'],
   memflame: ['flame_mem.svg'],
+  offcpuflame: ['flame_offcpu.svg'],
+  offcpu: ['offcpu_report.md'],
   perf: ['perf_report.md'],
   bottleneck: ['bottleneck_report.md'],
   info: ['info.txt'],
@@ -26,7 +28,7 @@ let tabPinned = false;      // 用户手动选过标签后保持不变，否则�
 let shownKey = '';          // 当前详情页显示的内容对应的状态，变化时才重新加载
 let pollTimer = null;
 let chosenFile = null;
-let symfs = { status: { state: 'none' }, pending: [] };  // 上传的符号目录状态（jobs.cgi?op=list 返回）
+let symfs = { status: { state: 'none' }, pending: [] };  // 上传的符号表状态（jobs.cgi?op=list 返回）
 let symfsUploading = false;
 
 // ---------------- 工具 ----------------
@@ -273,7 +275,7 @@ function upload() {
   });
 }
 
-// ---------------- 符号目录（rootfs_partition_unstripped） ----------------
+// ---------------- 符号表（G4 编译生成的 <rootfs>.syms.tar.gz） ----------------
 
 function showSymfsMsg(text, kind) {
   const el = $('#symfs-msg');
@@ -295,7 +297,7 @@ function renderSymfs() {
     lines.push(`<span class="dot ready"></span>使用上传的 <strong>${esc(s.name || '')}</strong>`);
     lines.push(`<span class="muted">${esc(s.files || '?')} 个文件，${esc(s.mb || '?')} MB · 添加于 ${esc(s.installed || '')}</span>`);
   } else {
-    lines.push('<span class="dot"></span>未添加，使用工程中按平台选择的符号目录');
+    lines.push('<span class="dot"></span>未添加：火焰图中只有内核函数名，用户态函数名无法解析');
   }
   for (const p of symfs.pending) {
     const what = p.op === 'add' ? `添加 ${(p.meta && p.meta.name) || ''}（${fmtSize(p.meta && p.meta.size)}）` : '删除';
@@ -316,9 +318,10 @@ function renderSymfs() {
 
 function addSymfs(file) {
   if (!file) return;
-  if (!/\.(tar\.gz|tgz)$/i.test(file.name) && !confirm(`${file.name} 不是 .tar.gz 文件，仍要上传吗？`)) return;
+  if (!/\.syms\.tar\.gz$/i.test(file.name) &&
+      !confirm(`${file.name} 看起来不是符号表包（G4 编译生成的 <rootfs>.syms.tar.gz），仍要上传吗？`)) return;
   if (symfs.status.state === 'ready' &&
-      !confirm(`用 ${file.name} 替换当前的符号目录（${symfs.status.name || ''}）？`)) return;
+      !confirm(`用 ${file.name} 替换当前的符号表（${symfs.status.name || ''}）？`)) return;
   symfsUploading = true;
   showSymfsMsg('', '');
   renderSymfs();
@@ -332,7 +335,7 @@ function addSymfs(file) {
 }
 
 async function deleteSymfs() {
-  if (!confirm('删除上传的符号目录？之后的任务将使用工程中按平台选择的符号目录。')) return;
+  if (!confirm('删除上传的符号表？之后的任务将无法解析用户态函数名。')) return;
   try {
     await api(`${API_SYMFS}?op=delete`, { method: 'POST' });
     showSymfsMsg('', '');
@@ -412,6 +415,7 @@ function defaultTab(job) {
 
 function tabEnabled(job, tab) {
   const need = TAB_FILES[tab];
+  if (!need) return false;   // 未知的标签（链接中的旧标签名、缓存的旧页面）
   return need.length === 0 || need.every((f) => outputsOf(job).includes(f));
 }
 
@@ -475,26 +479,97 @@ function renderDetail(force) {
   }
 }
 
+// 火焰图缩放：flamegraph.pl 生成的 SVG 宽度固定（1200），按比例设置根元素的 CSS 宽高（有 viewBox，内容随之缩放）。
+// 不改 width 属性：SVG 内的脚本用它计算点击放大，改了会错位。iframe 与页面同源，可以直接操作其中的文档。
+// 比例在切换任务、标签时保留：'fit' 为适应宽度，否则为数字
+const ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4];
+let flameZoom = 'fit';
+try { const z = localStorage.getItem('perfweb.flameZoom'); if (z) flameZoom = z === 'fit' ? 'fit' : (parseFloat(z) || 'fit'); } catch (e) { /* 无本地存储 */ }
+
+function setupFlameZoom(body) {
+  const frame = body.querySelector('.flame-frame');
+  const level = body.querySelector('.zoom-level');
+  let base = null; // SVG 原始宽高
+  let current = 1;
+
+  const svgEl = () => {
+    try {
+      const d = frame.contentDocument;
+      return d && d.documentElement && d.documentElement.tagName.toLowerCase() === 'svg' ? d.documentElement : null;
+    } catch (e) { return null; }
+  };
+  const fitScale = () => {
+    let w = frame.clientWidth;
+    // 高度超出显示区域时会有竖向滚动条，留出它的宽度
+    if (base.h * (w / base.w) > frame.clientHeight) w -= 18;
+    return Math.max(0.1, w / base.w);
+  };
+  const apply = () => {
+    const el = svgEl();
+    if (!el || !base) return;
+    current = flameZoom === 'fit' ? fitScale() : flameZoom;
+    el.style.width = Math.round(base.w * current) + 'px';
+    el.style.height = Math.round(base.h * current) + 'px';
+    level.textContent = Math.round(current * 100) + '%' + (flameZoom === 'fit' ? '（适应宽度）' : '');
+    try { localStorage.setItem('perfweb.flameZoom', String(flameZoom)); } catch (e) { /* 无本地存储 */ }
+  };
+
+  const init = () => {
+    const el = svgEl();
+    if (!el) return;
+    const vb = el.viewBox && el.viewBox.baseVal;
+    base = vb && vb.width ? { w: vb.width, h: vb.height }
+      : { w: el.width.baseVal.value || 1200, h: el.height.baseVal.value || 600 };
+    apply();
+  };
+  frame.addEventListener('load', init);
+  // 已经加载完（缓存）时 load 可能已经错过
+  try { if (frame.contentDocument && frame.contentDocument.readyState === 'complete') init(); } catch (e) { /* 跨域 */ }
+  body.querySelector('.zoom-tools').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-zoom]');
+    if (!b || !base) return;
+    const op = b.dataset.zoom;
+    if (op === 'fit') flameZoom = 'fit';
+    else if (op === 'in') flameZoom = ZOOM_STEPS.find((z) => z > current + 0.001) || ZOOM_STEPS[ZOOM_STEPS.length - 1];
+    else flameZoom = [...ZOOM_STEPS].reverse().find((z) => z < current - 0.001) || ZOOM_STEPS[0];
+    apply();
+  });
+  // 适应宽度时随窗口大小变化
+  const ro = new ResizeObserver(() => { if (flameZoom === 'fit' && document.body.contains(frame)) apply(); });
+  ro.observe(frame);
+  const stop = new MutationObserver(() => { if (!document.body.contains(frame)) { ro.disconnect(); stop.disconnect(); } });
+  stop.observe(body, { childList: true });
+}
+
 async function loadTab(job, tab) {
   const body = $('#tab-body');
   const id = job.id;
   const stillShown = () => selectedId === id && currentTab === tab;
   try {
-    if (tab === 'flame' || tab === 'memflame') {
-      const svg = tab === 'flame' ? 'flame.svg' : 'flame_mem.svg';
-      const hint = tab === 'flame'
-        ? '宽度代表占用 CPU 的比例'
-        : '每个样本是一次缺页（第一次写入一页新内存，4 KB），宽度代表新占用内存的多少；最上层多为 memset/memcpy，往下看是谁调用的';
+    if (tab === 'flame' || tab === 'memflame' || tab === 'offcpuflame') {
+      const svg = { flame: 'flame.svg', memflame: 'flame_mem.svg', offcpuflame: 'flame_offcpu.svg' }[tab];
+      const hint = {
+        flame: '宽度代表占用 CPU 的比例',
+        memflame: '每个样本是一次缺页（第一次写入一页新内存，4 KB），宽度代表新占用内存的多少；最上层多为 memset/memcpy，往下看是谁调用的',
+        offcpuflame: '宽度代表线程离开 CPU 的时间（微秒）：等锁、IO、事件、定时器，以及被抢占后等 CPU；空闲线程等事件也很宽，重点看锁（futex）、IO、缺页等不该等的位置。只统计带调用栈的切换（-C N 时每 N 次 1 次）',
+      }[tab];
       body.innerHTML = `<div class="tab-tools">
           <span class="muted">点击函数放大，Ctrl+F 搜索；${hint}</span><span class="spacer"></span>
+          <span class="zoom-tools">
+            <button type="button" data-zoom="out" title="缩小">−</button>
+            <span class="zoom-level" title="当前显示比例">100%</span>
+            <button type="button" data-zoom="in" title="放大">+</button>
+            <button type="button" data-zoom="fit" title="按显示区域宽度缩放">适应宽度</button>
+          </span>
           <a href="${fileUrl(id, svg)}" target="_blank" rel="noopener"><button type="button">新窗口打开</button></a>
           <a href="${fileUrl(id, svg, true)}"><button type="button">下载 SVG</button></a>
         </div>
         <iframe class="flame-frame" src="${fileUrl(id, svg)}" title="火焰图"></iframe>`;
+      setupFlameZoom(body);
       return;
     }
-    if (tab === 'perf' || tab === 'bottleneck') {
-      const name = tab === 'perf' ? 'perf_report.md' : 'bottleneck_report.md';
+    if (tab === 'perf' || tab === 'bottleneck' || tab === 'offcpu') {
+      const name = { perf: 'perf_report.md', bottleneck: 'bottleneck_report.md', offcpu: 'offcpu_report.md' }[tab];
       body.innerHTML = '<div class="muted">正在加载…</div>';
       const text = await fetchText(fileUrl(id, name));
       if (!stillShown()) return;
@@ -511,7 +586,7 @@ async function loadTab(job, tab) {
     }
     // 处理日志：worker.log + gen_flame.log（排队中的任务还没有日志）
     const parts = [];
-    for (const name of ['worker.log', 'gen_flame.log', 'gen_flame_mem.log']) {
+    for (const name of ['worker.log', 'gen_flame.log', 'gen_flame_mem.log', 'gen_flame_offcpu.log']) {
       try {
         parts.push(`<div class="log-title">${name}</div><pre class="log">${esc(await fetchText(fileUrl(id, name)))}</pre>`);
       } catch (e) { /* 文件还不存在 */ }
@@ -574,7 +649,22 @@ async function clearJobs() {
 
 // ---------------- 初始化 ----------------
 
+// 版本信息（version.json：version、author，安装时加上 build）
+async function loadVersion() {
+  try {
+    const resp = await fetch('version.json', { cache: 'no-store' });
+    if (!resp.ok) return;
+    const v = await resp.json();
+    const parts = [];
+    if (v.version) parts.push('版本 ' + v.version);
+    if (v.build) parts.push('安装于 ' + v.build);
+    if (v.author) parts.push('作者 ' + v.author);
+    $('#version').textContent = parts.join(' · ');
+  } catch (e) { /* 没有版本信息时不显示 */ }
+}
+
 function init() {
+  loadVersion();
   const fileInput = $('#file');
   const drop = $('#drop');
   fileInput.addEventListener('change', () => chooseFile(fileInput.files[0]));
@@ -621,7 +711,7 @@ function init() {
   const params = new URLSearchParams(location.hash.slice(1));
   if (params.get('job')) {
     selectedId = params.get('job');
-    currentTab = params.get('tab');
+    currentTab = TAB_FILES[params.get('tab')] ? params.get('tab') : null;
     tabPinned = !!currentTab;
   }
   loadJobs();

@@ -35,5 +35,5 @@ long long contentLength();
 // 把请求体（gzip 文件）完整写入 path，返回字节数；不是 gzip 或接收不完整时抛出异常（调用方负责清理）
 long long receiveGzipBody(const std::string& path, long long length, const std::string& notGzipMsg);
 
-// 上传的符号目录（rootfs_partition_unstripped）：worker 写的状态 + 排队中的添加/删除请求，JSON 对象
+// 上传的符号表（<rootfs>.syms.tar.gz）：worker 写的状态 + 排队中的添加/删除请求，JSON 对象
 std::string symfsStateJson();

@@ -16,8 +16,8 @@ LDFLAGS   ?=
 DATA_DIR       ?= /var/lib/perf-web
 # 上传文件大小上限（MB）
 MAX_UPLOAD_MB  ?= 1024
-# 符号目录（rootfs_partition_unstripped）压缩包大小上限（MB）
-MAX_SYMFS_MB   ?= 4096
+# 符号表包（G4 编译生成的 <rootfs>.syms.tar.gz，通常几 MB）大小上限（MB）
+MAX_SYMFS_MB   ?= 256
 
 DEFS = -DDATA_DIR='"$(DATA_DIR)"' -DMAX_UPLOAD_MB=$(MAX_UPLOAD_MB) -DMAX_SYMFS_MB=$(MAX_SYMFS_MB)
 

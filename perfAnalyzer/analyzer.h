@@ -1,6 +1,7 @@
 // analyzer.h - 统计分析与报告输出
 #pragma once
 
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -69,6 +70,10 @@ class Analyzer
 	void printOverview() const;
 
 	void printThreads() const;
+	void printOffcpuThreads(const std::function<std::string(const std::string&)>& topFuncs) const;
+
+	// 子进程统计（--children）
+	void printChildren() const;
 
 	// 沿累计占比最大的子节点向下走，打印线程内的主干调用路径
 	void printHotPath(const std::string& thread, double threadWeight) const;
@@ -85,6 +90,25 @@ class Analyzer
 	bool over(double w) const;
 
 	void detect();
+
+	// ---- off-CPU：锁和同步等待（按用户态 pthread 函数区分互斥锁 / 读写锁 / 条件变量 / 信号量） ----
+	struct LockSite
+	{
+		std::string kind, site;
+		double w = 0;
+		std::map<std::string, double> threads;
+	};
+	std::map<std::string, double> lockKindW; // 类型 -> 等待时间（微秒）
+	std::vector<LockSite> lockSites;		 // 互斥锁 / 读写锁按调用点，按等待时间降序
+	double futexW = 0;						 // 内核栈为 futex 等待的时间
+	void collectLockWaits();
+	void printLockWaits() const;
+	// 一个 off-CPU 调用栈的等待原因（按内核栈和用户态 pthread 函数）；blocking = 线程有活干却在等
+	std::string waitReason(const Stack& s, bool* blocking = nullptr) const;
+	int innermostUser(const Stack& s) const; // 最靠近采样点的用户态帧下标，没有返回 0
+	void printWaitReasons() const;
+	void detectOffCpu();
+	Finding waitFinding(const std::string& reason, const std::string& title) const;
 
 	void printFindings() const;
 

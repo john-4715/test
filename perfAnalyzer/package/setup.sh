@@ -6,11 +6,11 @@
 #                      web/（网页、CGI 源码、worker、install.sh）
 #   src/FlameGraph     flamegraph.pl 等脚本
 #   perf/              主机版 perf 及其依赖库（系统里没有能用的 perf 时使用）
-#   toolchain/<名称>/  交叉编译工具链（gen_flame.sh 用其中的 strip 核对板子上程序的版本，也可用于编译）
-#   G4/<rootfs>/rootfs_partition_unstripped   （可选，旧版安装包）未 strip 的符号目录；现在在网页上传
+#   toolchain/<名称>/  （可选）交叉编译工具链：用于交叉编译；网页服务不需要
+# 符号表不在安装包中：部署后在网页上传 G4 编译生成的 <rootfs>.syms.tar.gz
 #
 # 安装位置：
-#   /opt/perf-web/{perfAnalyzer,FlameGraph,perf,G4}
+#   /opt/perf-web/{perfAnalyzer,FlameGraph,perf}（旧版安装包的 /opt/perf-web/G4 符号目录在更新时删除）
 #   /opt/<工具链名称>      与开发机路径相同（gen_flame.sh 和工程 Makefile 中写的是这个路径）
 #   网页、CGI、lighttpd 配置、systemd 单元、/var/lib/perf-web 由 perfAnalyzer/web/install.sh 安装
 #
@@ -162,7 +162,7 @@ done
 [ "$found_tc" -eq 1 ] || log "安装包中没有工具链，跳过（gen_flame.sh 将无法核对板子上程序的版本）"
 
 # ---------------------------------------------------------------------------
-step "[3/7] 安装 perfAnalyzer、FlameGraph、符号目录到 $PREFIX"
+step "[3/7] 安装 perfAnalyzer、FlameGraph 到 $PREFIX"
 # ---------------------------------------------------------------------------
 mkdir -p "$PREFIX"
 chmod 755 "$PREFIX"
@@ -170,14 +170,12 @@ chmod 755 "$PREFIX"
 install_tree "$BUNDLE/src/perfAnalyzer" "$PREFIX/perfAnalyzer" "$WORKER_USER:$WORKER_USER"
 install_tree "$BUNDLE/src/FlameGraph" "$PREFIX/FlameGraph" root:root
 log "perfAnalyzer（含 web/）、FlameGraph 已安装"
-for r in "$BUNDLE"/G4/*/; do
-    [ -d "$r/rootfs_partition_unstripped" ] || continue
-    name=$(basename "$r")
-    log "符号目录 $name（约 $(du -sh "$r" | cut -f1)）"
-    install_tree "$r" "$PREFIX/G4/$name" root:root
-done
-[ -d "$PREFIX/G4" ] || { mkdir -p "$PREFIX/G4"; log "符号目录不在安装包中：在网页“符号目录”上传 rootfs_partition_unstripped"; }
-chmod 755 "$PREFIX/G4"
+# 旧版安装包装的 G4 符号目录：网页只用上传的符号表，不再需要
+if [ -d "$PREFIX/G4" ]; then
+    log "删除旧版安装包的符号目录 $PREFIX/G4（约 $(du -sh "$PREFIX/G4" | cut -f1)，网页现在只用上传的符号表）"
+    rm -rf "${PREFIX:?}/G4"
+fi
+log "符号表不在安装包中：部署后在网页“符号表”上传 G4 编译生成的 <rootfs>.syms.tar.gz"
 
 # ---------------------------------------------------------------------------
 step "[4/7] perf"
@@ -231,12 +229,11 @@ step "[6/7] 配置并安装网页服务（lighttpd、CGI、worker）"
 # 新安装：worker 配置模板中的路径改成本机的安装位置
 conf_tpl="$WEB_DIR/worker/perf-web.conf"
 sed -i -e "s|^ANALYZER_DIR=.*|ANALYZER_DIR=$PREFIX/perfAnalyzer|" \
-       -e "s|^FLAMEGRAPH=.*|FLAMEGRAPH=$PREFIX/FlameGraph|" \
-       -e "s|^G4_DIR=.*|G4_DIR=$PREFIX/G4|" "$conf_tpl"
+       -e "s|^FLAMEGRAPH=.*|FLAMEGRAPH=$PREFIX/FlameGraph|" "$conf_tpl"
 # 已安装过：install.sh 保留现有配置，只修正指向不存在目录的路径
 conf=/etc/perf-web/perf-web.conf
 if [ -f "$conf" ]; then
-    for kv in "ANALYZER_DIR=$PREFIX/perfAnalyzer" "FLAMEGRAPH=$PREFIX/FlameGraph" "G4_DIR=$PREFIX/G4"; do
+    for kv in "ANALYZER_DIR=$PREFIX/perfAnalyzer" "FLAMEGRAPH=$PREFIX/FlameGraph"; do
         key=${kv%%=*}
         cur=$(sed -n "s|^$key=||p" "$conf" | tail -n 1)
         if [ ! -d "$cur" ]; then
@@ -273,9 +270,11 @@ done
 systemctl is-active --quiet perf-web-worker.path && log "  perf-web-worker.path 已启动" ||
     { warn "perf-web-worker.path 没有运行（systemctl status perf-web-worker.path）"; ok=0; }
 command -v perf > /dev/null 2>&1 && perf --version > /dev/null 2>&1 && log "  perf 可用" || { warn "perf 不可用"; ok=0; }
-for r in "$PREFIX"/G4/*/; do
-    [ -d "$r" ] && log "  符号目录 $(basename "$r")"
-done
+if [ -f /var/lib/perf-web/symfs/rootfs_syms/.perf-syms ]; then
+    log "  符号表：$(sed -n 's/.*"name": "\([^"]*\)".*/\1/p' /var/lib/perf-web/symfs/status.json 2>/dev/null)"
+else
+    log "  符号表：未上传（在网页“符号表”上传 G4 编译生成的 <rootfs>.syms.tar.gz）"
+fi
 
 ip=$(hostname -I 2>/dev/null | awk '{print $1}')
 echo

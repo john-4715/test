@@ -21,6 +21,7 @@ constexpr uint8_t ELFDATA2LSB = 1;
 constexpr uint32_t PT_LOAD = 1;
 constexpr uint32_t SHT_SYMTAB = 2;
 constexpr uint32_t SHT_DYNSYM = 11;
+constexpr uint8_t STT_OBJECT = 1;
 constexpr uint8_t STT_FUNC = 2;
 constexpr uint8_t STT_GNU_IFUNC = 10;
 constexpr uint16_t SHN_UNDEF = 0;
@@ -72,7 +73,7 @@ struct SectionHdr
 // ---------------------------------------------------------------------------
 // ElfFile
 // ---------------------------------------------------------------------------
-bool ElfFile::load(const string& path)
+bool ElfFile::load(const string& path, bool withData)
 {
 	ifstream f(path, ios::binary);
 	if (!f)
@@ -228,7 +229,9 @@ bool ElfFile::load(const string& path)
 			shndx = rd<uint16_t>(symData, o + 14);
 		}
 		uint8_t stype = info & 0xf;
-		if ((stype != STT_FUNC && stype != STT_GNU_IFUNC) || shndx == SHN_UNDEF || value == 0)
+		bool isFunc = (stype == STT_FUNC || stype == STT_GNU_IFUNC);
+		bool isData = withData && stype == STT_OBJECT && size > 0; // 锁等全局变量总有大小
+		if ((!isFunc && !isData) || shndx == SHN_UNDEF || value == 0)
 			continue;
 		if (nameOff >= strData.size())
 			continue;
@@ -237,22 +240,162 @@ bool ElfFile::load(const string& path)
 		if (len == 0 || nm[0] == '$')
 			continue; // 跳过 ARM 映射符号 $a/$t/$d
 		ElfSymbol s;
-		s.addr = (machine == EM_ARM) ? (value & ~1ULL) : value; // Thumb 函数地址最低位为 1
+		s.addr = (isFunc && machine == EM_ARM) ? (value & ~1ULL) : value; // Thumb 函数地址最低位为 1
 		s.size = size;
+		s.bind = (uint8_t)(info >> 4);
 		s.name = stripVersion(demangle(string(nm, len)));
-		syms_.push_back(std::move(s));
+		(isFunc ? syms_ : data_).push_back(std::move(s));
 	}
+	sortSymbols();
+	sortData();
+	return true;
+}
+
+// 同一地址有多个名字（别名）时选哪个，与 perf 的 choose_best_symbol 相同：
+// 有大小的 > 非 WEAK > GLOBAL > 开头下划线少的 > 名字长的
+static bool betterSymbol(const ElfSymbol& a, const ElfSymbol& b)
+{
+	if ((a.size > 0) != (b.size > 0))
+		return a.size > 0;
+	if ((a.bind == 2) != (b.bind == 2))
+		return b.bind == 2;
+	if ((a.bind == 1) != (b.bind == 1))
+		return a.bind == 1;
+	size_t ua = a.name.find_first_not_of('_'), ub = b.name.find_first_not_of('_');
+	ua = ua == string::npos ? a.name.size() : ua;
+	ub = ub == string::npos ? b.name.size() : ub;
+	if (ua != ub)
+		return ua < ub;
+	return a.name.size() > b.name.size();
+}
+
+void ElfFile::sortSymbols()
+{
 	sort(syms_.begin(), syms_.end(),
 		[](const ElfSymbol& a, const ElfSymbol& b)
 		{
 			if (a.addr != b.addr)
 				return a.addr < b.addr;
-			return a.size > b.size;
+			return betterSymbol(a, b);
 		});
-	// 同一地址只保留一个（优先保留有大小的）
+	// 同一地址只保留一个（按 betterSymbol 排在最前的）
 	syms_.erase(
 		unique(syms_.begin(), syms_.end(), [](const ElfSymbol& a, const ElfSymbol& b) { return a.addr == b.addr; }),
 		syms_.end());
+}
+
+void ElfFile::sortData()
+{
+	sort(data_.begin(), data_.end(),
+		[](const ElfSymbol& a, const ElfSymbol& b)
+		{
+			if (a.addr != b.addr)
+				return a.addr < b.addr;
+			return betterSymbol(a, b);
+		});
+	data_.erase(
+		unique(data_.begin(), data_.end(), [](const ElfSymbol& a, const ElfSymbol& b) { return a.addr == b.addr; }),
+		data_.end());
+}
+
+const ElfSymbol* ElfFile::lookupData(uint64_t vaddr) const
+{
+	if (data_.empty())
+		return nullptr;
+	auto it = upper_bound(data_.begin(), data_.end(), vaddr,
+		[](uint64_t a, const ElfSymbol& s) { return a < s.addr; });
+	if (it == data_.begin())
+		return nullptr;
+	--it;
+	// 数据符号都带大小，地址须落在 [addr, addr+size) 内
+	return (it->size > 0 && vaddr < it->addr + it->size) ? &*it : nullptr;
+}
+
+// 符号表文件格式（export_syms.sh 生成）：
+//   #perf-sym 1
+//   type 3 / machine 40 / md5 <md5> / load <偏移> <地址> <大小>（十六进制）/ symtab 1|0
+//   <地址(十六进制)> <大小(十进制或 0x)> <绑定 G/W/L> <名字>（PLT 项的名字为 <函数>@plt）
+bool ElfFile::loadSym(const string& path)
+{
+	ifstream f(path);
+	string line;
+	if (!f || !getline(f, line) || !startsWith(line, "#perf-sym"))
+		return false;
+	uint16_t machine = 0;
+	while (getline(f, line))
+	{
+		if (line.empty() || line[0] == '#')
+			continue;
+		istringstream is(line);
+		string a, b;
+		if (!(is >> a >> b))
+			continue;
+		try
+		{
+			if (a == "type")
+				type_ = (uint16_t)stoul(b);
+			else if (a == "machine")
+				machine = (uint16_t)stoul(b);
+			else if (a == "symtab")
+				fromSymtab_ = b == "1";
+			else if (a == "load")
+			{
+				string c, d;
+				if (!(is >> c >> d))
+					continue;
+				Segment s;
+				s.offset = stoull(b, nullptr, 16);
+				s.vaddr = stoull(c, nullptr, 16);
+				s.filesz = stoull(d, nullptr, 16);
+				loads_.push_back(s);
+			}
+			else if (a == "md5")
+				continue;
+			else if (a == "data")
+			{
+				// 数据符号：data <地址> <大小> <绑定> <名字>（b 已是地址）
+				string sz, bind, nm;
+				if (!(is >> sz >> bind))
+					continue;
+				getline(is, nm);
+				nm = trim(nm);
+				uint64_t value = stoull(b, nullptr, 16);
+				if (nm.empty() || nm[0] == '$' || value == 0)
+					continue;
+				ElfSymbol s;
+				s.addr = value; // 数据地址没有 Thumb 位
+				s.size = stoull(sz, nullptr, 0);
+				s.bind = bind == "L" ? 0 : bind == "W" ? 2 : 1;
+				s.name = demangle(stripVersion(nm));
+				data_.push_back(std::move(s));
+			}
+			else
+			{
+				string bind, nm;
+				is >> bind;
+				getline(is, nm);
+				nm = trim(nm);
+				uint64_t value = stoull(a, nullptr, 16);
+				if (nm.empty() || nm[0] == '$' || value == 0)
+					continue;
+				ElfSymbol s;
+				s.addr = (machine == EM_ARM) ? (value & ~1ULL) : value;
+				s.size = stoull(b, nullptr, 0);
+				s.bind = bind == "L" ? 0 : bind == "W" ? 2 : 1;
+				// 先去掉 @版本 / @plt 再 demangle（_Z...@plt 不能直接 demangle）
+				s.name = demangle(stripVersion(nm));
+				syms_.push_back(std::move(s));
+			}
+		}
+		catch (...)
+		{
+		}
+	}
+	if (loads_.empty())
+		return false;
+	fromSymFile_ = true;
+	sortSymbols();
+	sortData();
 	return true;
 }
 
@@ -279,10 +422,14 @@ const ElfSymbol* ElfFile::lookup(uint64_t vaddr) const
 	--it;
 	if (it->size > 0)
 		return vaddr < it->addr + it->size ? &*it : nullptr;
-	// 没有大小信息：认为延伸到下一个符号之前
+	// 没有大小信息：认为延伸到下一个符号之前，但不超出符号所在的加载段
+	// （帧指针回溯出错时地址可能落在数据段，不能算到代码段最后一个函数如 _fini 头上）
 	auto next = it + 1;
 	if (next != syms_.end() && vaddr >= next->addr)
 		return nullptr;
+	for (const auto& seg : loads_)
+		if (it->addr >= seg.vaddr && it->addr < seg.vaddr + seg.filesz)
+			return vaddr < seg.vaddr + seg.filesz ? &*it : nullptr;
 	return &*it;
 }
 
@@ -395,8 +542,15 @@ ElfFile* Symbolizer::getElf(const string& path)
 		return it->second.get();
 	auto ef = std::make_unique<ElfFile>();
 	ElfFile* r = nullptr;
-	if (ef->load(root_ + path))
+	if (ef->load(root_ + path, loadData_))
 		r = ef.get();
+	else
+	{
+		// 符号目录中没有 ELF 文件时，找 export_syms.sh 导出的 <文件>.sym
+		ef = std::make_unique<ElfFile>();
+		if (!root_.empty() && ef->loadSym(root_ + path + ".sym"))
+			r = ef.get();
+	}
 	cache_[path] = r ? std::move(ef) : nullptr;
 	return r;
 }
@@ -443,6 +597,22 @@ bool Symbolizer::lookupFile(const string& path, uint64_t vaddr, string& name, ui
 	name = s->name;
 	offset = vaddr - s->addr;
 	return true;
+}
+
+int Symbolizer::resolveData(const string& path, uint64_t runtimeAddr, uint64_t loadBase, string& name,
+							uint64_t& offset)
+{
+	ElfFile* ef = getElf(path);
+	if (!ef)
+		return -1;
+	// ET_EXEC：运行地址即链接地址；ET_DYN（PIE/.so）：减去加载基址
+	uint64_t vaddr = ef->isExecutable() ? runtimeAddr : runtimeAddr - loadBase;
+	const ElfSymbol* s = ef->lookupData(vaddr);
+	if (!s)
+		return 0;
+	name = s->name;
+	offset = vaddr - s->addr;
+	return 1;
 }
 
 bool Symbolizer::resolve(uint64_t ip, const string& dso, int pid, string& name)
