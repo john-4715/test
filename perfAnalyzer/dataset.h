@@ -74,6 +74,12 @@ struct Dataset
 	std::unordered_map<std::string, std::string> addrDso; // 地址帧名 -> 板子上的完整文件路径
 	bool childrenTracked = false;					   // --children 且输入中有 FORK 事件
 	std::map<std::string, ChildStat> children;		   // 命令链 -> 统计
+	// --watch：只统计 Target Process 列表中的进程
+	bool watchOn = false;
+	std::vector<std::string> watchNames; // 列表中的进程名
+	double watchSkipped = 0;			 // 其他进程的样本（off-CPU：带调用栈的切换）个数，未计入
+	double watchSeen = 0;				 // 全部样本个数（计入的 + 未计入的）
+	size_t watchNoPid = 0;				 // 样本头没有进程号（perf script 没有 -F +pid），这些样本无法过滤
 
 	// 输出折叠栈（可直接交给 flamegraph.pl）
 	void writeFolded(const std::string& path, bool markKernel) const;

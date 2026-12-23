@@ -19,6 +19,8 @@ struct Finding
 	std::vector<std::string> details;
 	std::string advice;
 	std::string effort; // 改动难度
+	std::string action; // 一句话处理方法（分析结果汇总用）
+	std::string where;	// 主要位置：业务函数或线程（分析结果汇总用）
 };
 
 class Analyzer
@@ -65,7 +67,8 @@ class Analyzer
 	// ---- 输出 ----
 	void printHeader() const;
 
-	void printQuality() const;
+	void printQuality();
+	std::vector<std::string> dataIssues; // 影响结论可信度、需要处理的数据问题（一句话，分析结果汇总用）
 
 	void printOverview() const;
 
@@ -111,6 +114,12 @@ class Analyzer
 	Finding waitFinding(const std::string& reason, const std::string& title) const;
 
 	void printFindings() const;
+	// 可以落实到代码的问题，按“占比 / 改动难度”排序（分析结果汇总的问题表用）
+	std::vector<const Finding*> prioritized() const;
 
 	void printCaveats() const;
+
+	// 第六节：分析结果汇总，只列需要解决与优化的问题（第七节是说明）
+	void printSummary() const;
+	double cpuSeconds() const; // CPU 时间（秒），无法计算返回 -1
 };

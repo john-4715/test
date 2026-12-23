@@ -306,6 +306,16 @@ process_job() {
             local ropts=(--symfs "$(job_symfs)")
             [ -f "$root/maps.txt" ] && ropts+=(--maps "$root/maps.txt")
             [ -s "$job/out/offcpu_report.md" ] && ropts+=(--wait-report)
+            # 全量采集时报告里的用户态位置是 "库@0x运行地址"：perf.data 的 MMAP 记录（和 FORK 记录，线程 -> 进程）
+            # 用来换算成 "库+0x偏移"，再解析成函数名
+            if grep -qx "SYSTEM=1" "$root/raw/params" 2> /dev/null; then
+                local pd
+                for pd in "$root/offcpu/perf.data" "$root/cpu/perf.data" "$root/mem/perf.data"; do
+                    [ -f "$pd" ] && perf script --force -i "$pd" --show-mmap-events --show-task-events -F comm,pid 2> /dev/null |
+                        grep -E "PERF_RECORD_(MMAP|FORK)"
+                done > "$job/mmap_events.txt"
+                [ -s "$job/mmap_events.txt" ] && ropts+=(--mmap-events "$job/mmap_events.txt")
+            fi
             write_status "$job" step="整理瓶颈报告（解析函数名）"
             if [ -x "$ANALYZER_BIN" ] && "$ANALYZER_BIN" --resolve-report "$root/bottleneck_report.md" "${ropts[@]}" \
                     > "$job/out/bottleneck_report.md" 2>>"$wlog"; then
@@ -321,7 +331,7 @@ process_job() {
     fi
 
     if [ "$KEEP_INTERMEDIATE" != 1 ]; then
-        rm -rf "$job/data" "$job/gen" "$job/gen_mem" "$job/gen_offcpu"
+        rm -rf "$job/data" "$job/gen" "$job/gen_mem" "$job/gen_offcpu" "$job/mmap_events.txt"
     fi
     chmod -R g+rwX "$job" 2>/dev/null
 

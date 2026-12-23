@@ -305,6 +305,17 @@ if [ -z "$(perf script --force -i "$DATA" -F tid 2> /dev/null | head -n 1)" ] &&
     exit 0
 fi
 
+# 全量采集（raw/params 中 SYSTEM=1）且有 PerfMonitor 的 raw/watch.txt：只统计 Target Process 列表中的进程、
+# 它们启动的子进程和内核线程。样本需要进程号（-F +pid），采集中启动的进程靠 FORK/COMM 记录（--show-task-events）
+WATCH_EXTRA=""
+WATCH_FLAGS=""
+RAW_DIR="$DATA_DIR/../raw"
+if grep -qx "SYSTEM=1" "$RAW_DIR/params" 2> /dev/null && [ -s "$RAW_DIR/watch.txt" ]; then
+    WATCH_EXTRA="-F +pid --show-task-events"
+    WATCH_FLAGS="--watch $(cd "$RAW_DIR" && pwd)/watch.txt"
+    log "全量采集：只统计 Target Process 列表中的进程（raw/watch.txt）"
+fi
+
 OFFCPU_ARGS=()
 if [ "$OFFCPU_MODE" -eq 1 ]; then
     # info.txt "one call stack per N switch(es)"：等待原因表按 N 还原成全部切换的估算；
@@ -314,12 +325,14 @@ if [ "$OFFCPU_MODE" -eq 1 ]; then
     [ -n "$PERIOD" ] && AFLAGS="$AFLAGS --switch-period $PERIOD"
     TOTALS="$DATA_DIR/../raw/offcpu.txt"
     [ -f "$TOTALS" ] && AFLAGS="$AFLAGS --offcpu-totals $(cd "$(dirname "$TOTALS")" && pwd)/offcpu.txt"
-    OFFCPU_ARGS=(PERF_SCRIPT_EXTRA=--show-switch-events "ANALYZER_FLAGS=$AFLAGS" "FLAME_FLAGS=--colors io --countname us")
-fi
+    OFFCPU_ARGS=("PERF_SCRIPT_EXTRA=--show-switch-events $WATCH_EXTRA" "ANALYZER_FLAGS=$AFLAGS $WATCH_FLAGS"
+                 "FLAME_FLAGS=--colors io --countname us")
 # 内存缺页：进程 system/popen 启动的子进程（sh、cp 等）的缺页多在动态链接器加载程序时，
 # 合并为“启动它的线程;child process: sh -> cp;exec cp”，报告中统计各命令的启动次数
-if [ "$MEM_MODE" -eq 1 ]; then
-    OFFCPU_ARGS=(PERF_SCRIPT_EXTRA=--show-task-events ANALYZER_FLAGS=--children)
+elif [ "$MEM_MODE" -eq 1 ]; then
+    OFFCPU_ARGS=("PERF_SCRIPT_EXTRA=--show-task-events${WATCH_EXTRA:+ -F +pid}" "ANALYZER_FLAGS=--children $WATCH_FLAGS")
+elif [ -n "$WATCH_FLAGS" ]; then
+    OFFCPU_ARGS=("PERF_SCRIPT_EXTRA=$WATCH_EXTRA" "ANALYZER_FLAGS=$WATCH_FLAGS")
 fi
 
 make -C "$ANALYZER_DIR" report \

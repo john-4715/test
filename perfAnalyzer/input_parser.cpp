@@ -4,10 +4,13 @@
 #include "string_utils.h"
 #include "symbol_rules.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -146,8 +149,103 @@ static bool headTidTime(const vector<string>& tok, int ts, int& tid, double& t)
 	return true;
 }
 
+// --watch：全量采集只统计 Target Process 列表中的进程（PerfMonitor 的 raw/watch.txt，见 BnCollect.cpp watchSnapshot）
+//   L 名字：列表中的进程名；W pid：列表中的进程及其子进程；K pid：内核线程
+// 采集中启动的进程由 PERF_RECORD_FORK 的父进程判断，被 SSWatchdog 重新启动的进程由 exec 后的进程名判断
+class WatchFilter
+{
+  public:
+	bool load(const string& file)
+	{
+		ifstream f(file);
+		string l;
+		while (getline(f, l))
+		{
+			istringstream is(l);
+			string k, v;
+			if (!(is >> k >> v))
+				continue;
+			if (k == "L")
+			{
+				if (find(names_.begin(), names_.end(), v) == names_.end())
+					names_.push_back(v);
+			}
+			else if (k == "W" || k == "K")
+				pids_.insert(atoi(v.c_str()));
+		}
+		pids_.insert(2); // kthreadd
+		return !names_.empty();
+	}
+	const vector<string>& names() const { return names_; }
+
+	// "... PERF_RECORD_FORK(pid:tid):(ppid:ptid)"：新进程的父进程（perf 开始时为已有的线程合成的记录也有）
+	void fork(const string& l)
+	{
+		size_t p = l.find("PERF_RECORD_FORK(");
+		int cp = 0, ct = 0, pp = 0, pt = 0;
+		if (p != string::npos && sscanf(l.c_str() + p, "PERF_RECORD_FORK(%d:%d):(%d:%d)", &cp, &ct, &pp, &pt) == 4 &&
+			cp != pp)
+		{
+			parent_[cp] = pp;
+			memo_.erase(cp);
+		}
+	}
+	// "... PERF_RECORD_COMM[ exec]: name:pid/tid"：进程名（主线程的名字）
+	void comm(const string& l)
+	{
+		size_t c = l.find(": ", l.find("PERF_RECORD_COMM"));
+		if (c == string::npos)
+			return;
+		string t = trim(l.substr(c + 2));
+		size_t colon = t.rfind(':'), sl = t.find('/', colon == string::npos ? 0 : colon);
+		if (colon == string::npos || sl == string::npos)
+			return;
+		int pid = atoi(t.substr(colon + 1, sl - colon - 1).c_str()), tid = atoi(t.substr(sl + 1).c_str());
+		if (pid == tid)
+		{
+			comm_[pid] = t.substr(0, colon);
+			memo_.erase(pid);
+		}
+	}
+	// 进程是否计入：列表中的进程（名字前 15 个字符，与 comm 一样）及其子孙进程、内核线程、idle（样本的 pid 为 0）
+	bool keep(int pid, int depth = 0)
+	{
+		if (pids_.count(pid) || (pid <= 0 && depth == 0))
+			return true;
+		if (pid <= 1) // init 和它的父进程 0 不算：被 init / SSWatchdog 启动不说明在列表中
+			return false;
+		auto m = memo_.find(pid);
+		if (m != memo_.end())
+			return m->second;
+		bool k = false;
+		auto c = comm_.find(pid);
+		if (c != comm_.end())
+			for (auto& n : names_)
+				if (n.substr(0, 15) == c->second)
+					k = true;
+		auto p = parent_.find(pid);
+		if (!k && p != parent_.end() && depth < 64)
+			k = keep(p->second, depth + 1);
+		memo_[pid] = k;
+		return k;
+	}
+
+  private:
+	vector<string> names_;
+	set<int> pids_;
+	unordered_map<int, int> parent_;
+	unordered_map<int, string> comm_;
+	unordered_map<int, bool> memo_;
+};
+
 bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 {
+	WatchFilter watch;
+	if (!opt_.watchFile.empty() && watch.load(opt_.watchFile))
+	{
+		ds.watchOn = true;
+		ds.watchNames = watch.names();
+	}
 	string line, comm;
 	vector<Frame> frames;
 	bool inSample = false;
@@ -212,6 +310,20 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 				return;
 			ds.childrenTracked = true;
 			pidOfTid[ct] = cp;
+			// perf 开始时为已有的线程合成的 FORK 记录时间为 0：不是采集中启动的子进程（全量采集时每个进程都有一条）
+			vector<string> tk = splitWs(l.substr(0, p));
+			int tsi = -1, ftid = 0;
+			double ft = 0;
+			for (int i = 0; i < (int)tk.size(); i++)
+				if (isTimestampTok(tk[i]))
+				{
+					tsi = i;
+					break;
+				}
+			if (headTidTime(tk, tsi, ftid, ft) && ft == 0 && cp != pp)
+				return;   // 进程名由随后的（合成的）COMM 记录给出
+			if (cp != pp && (pp == 2 || (ds.watchOn && !watch.keep(pp))))
+				return;   // kthreadd 创建的内核线程不是命令；--watch：其他进程启动的命令不统计
 			if (cp == pp)
 			{ // 新线程
 				auto c = commOfTid.find(pt);
@@ -360,6 +472,10 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 		if (line.find("PERF_RECORD_") != string::npos)
 		{
 			flush();
+			if (ds.watchOn && line.find("PERF_RECORD_FORK") != string::npos)
+				watch.fork(line);
+			else if (ds.watchOn && line.find("PERF_RECORD_COMM") != string::npos)
+				watch.comm(line);
 			if (opt_.offcpu && line.find("PERF_RECORD_SWITCH") != string::npos)
 				switchRecord(line);
 			else if (opt_.children && (line.find("PERF_RECORD_FORK") != string::npos ||
@@ -395,6 +511,17 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 			curT = atof(tok[ts].c_str());
 			if (curT > lastT)
 				lastT = curT;
+		}
+		if (ds.watchOn)
+		{
+			ds.watchSeen += 1;
+			if (curPid < 0)
+				ds.watchNoPid++;
+			else if (!watch.keep(curPid))
+			{
+				ds.watchSkipped += 1; // 其他进程的样本：不计入（帧行因 inSample 为 false 被跳过）
+				continue;
+			}
 		}
 		comm.clear();
 		for (int i = 0; i < pidIdx; i++)

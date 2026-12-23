@@ -23,11 +23,14 @@ struct Options
 	std::string addrList;	  // 输出地址清单文件（配合 --addr）
 	std::string resolveAddrs; // 把地址清单解析成函数名（主机上使用，配合 --symfs）
 	std::string resolveReport; // 就地把瓶颈报告里的地址解析成函数名/锁名（配合 --symfs，锁名另需 --maps）
+	std::string mmapEvents;	   // --resolve-report：perf script --show-mmap-events 的 MMAP 记录（全量采集的 "lib@0x运行地址" 换算成 lib+0x偏移）
 	bool waitReport = false;   // --resolve-report：有 perf-web 等待报告，第 2 节每个原因的线程/位置明细换成一行指向它
 	bool offcpu = false;	  // off-CPU 模式：输入带 PERF_RECORD_SWITCH（perf script --show-switch-events），
 							  // 每个调用栈按这次离开 CPU 的时长（微秒）计权重
 	int switchPeriod = 0;	  // off-CPU：-C N，每 N 次切换记录 1 个调用栈（info.txt），等待时间按 N 还原成全部切换的估算
 	std::string offcpuTotals; // off-CPU：PerfMonitor 的 raw/offcpu.txt，T 行是每个线程全部切换的精确睡眠/被抢占时间
+	std::string watchFile;	  // 全量采集：PerfMonitor 的 raw/watch.txt，只统计 Target Process 列表中的进程、它们的子进程和内核线程
+							  // （输入需带进程号和 FORK/COMM，即 perf script -F +pid --show-task-events）
 	bool children = false;	  // 子进程合并：fork 出的子进程的样本合并为“父线程;child process: 命令链;exec 命令”
 							  // （输入需带 PERF_RECORD_FORK/COMM，即 perf script --show-task-events）
 };

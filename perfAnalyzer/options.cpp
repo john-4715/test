@@ -27,6 +27,9 @@ void usage(const char* prog)
 		 << "  --children                   子进程合并：被采集进程 fork 出的子进程（system/popen 启动的 sh、cp 等）\n"
 		 << "                               不保留调用栈，按“启动它的线程;child process: sh -> cp;exec cp”合并，\n"
 		 << "                               报告中统计每个命令的启动次数。需要 perf script --show-task-events\n"
+		 << "  --watch <文件>               全量采集：PerfMonitor 的 raw/watch.txt，只统计 Target Process 列表中的进程、\n"
+		 << "                               它们启动的子进程和内核线程，其他进程的样本不计入。需要 perf script -F +pid\n"
+		 << "                               --show-task-events（样本带进程号，FORK/COMM 记录用来认出采集中启动的进程）\n"
 		 << "\n"
 		 << "ELF 符号解析（perf 无法解析用户态函数名时，由本工具读取 ELF 符号表解析）：\n"
 		 << "  --symfs <目录>               ELF 文件路径前缀，在板子上直接解析时不需要\n"
@@ -40,6 +43,8 @@ void usage(const char* prog)
 		 << "  --resolve-addrs <文件>       把地址清单解析成函数名，需配合 --symfs <未 strip 的根目录>\n"
 		 << "  --resolve-report <文件>      就地把瓶颈报告（bottleneck_report.txt）里的地址解析成函数名；\n"
 		 << "                               需配合 --symfs，第 5 节锁名另需 --maps <进程 maps.txt>；结果写到标准输出\n"
+		 << "  --mmap-events <文件>         配合 --resolve-report：perf script --show-mmap-events 输出中的 MMAP 记录；全量采集的报告\n"
+		 << "                               里没有内存映射的用户态位置是 \"库@0x运行地址\"，按记录换算成 \"库+0x偏移\" 再解析\n"
 		 << "  --wait-report                配合 --resolve-report：已有 perf-web 等待报告，第 2 节每个原因的线程和位置明细\n"
 		 << "                               （与等待报告重复）换成一行说明\n"
 		 << "  示例：板子上  perf_analyzer out.perf --addr-list addrs.txt > report.txt\n"
@@ -86,6 +91,8 @@ int parseOptions(int argc, char** argv, Options& opt)
 			opt.offcpu = true;
 		else if (a == "--children")
 			opt.children = true;
+		else if (a == "--watch")
+			opt.watchFile = next();
 		else if (a == "--switch-period")
 			opt.switchPeriod = stoi(next());
 		else if (a == "--offcpu-totals")
@@ -96,6 +103,8 @@ int parseOptions(int argc, char** argv, Options& opt)
 			opt.symfs = next();
 		else if (a == "--maps")
 			opt.mapsFile = next();
+		else if (a == "--mmap-events")
+			opt.mmapEvents = next();
 		else if (a == "--addr")
 			opt.addrMode = true;
 		else if (a == "--addr-list")

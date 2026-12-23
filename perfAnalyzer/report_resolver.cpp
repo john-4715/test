@@ -5,6 +5,7 @@
 #include "string_utils.h"
 
 #include <algorithm>
+#include <map>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
@@ -69,6 +70,8 @@ class ReportResolver
 		indexSymfs();
 		if (!opt_.mapsFile.empty())
 			loadMaps(opt_.mapsFile);
+		if (!opt_.mmapEvents.empty())
+			loadMmapEvents(opt_.mmapEvents);
 
 		// ②：先定位第 5 节锁表的行
 		unordered_map<size_t, string> lockRows; // 行号 -> 锁地址 "0x..."
@@ -77,8 +80,10 @@ class ReportResolver
 		// 逐行注释：① 函数 token，③ 列式热点/缺页行，② 锁行
 		for (size_t i = 0; i < lines.size(); i++)
 		{
-			string l = annotateFuncTokens(lines[i]); // ①
+			string l = absTokens_.empty() ? lines[i] : convertAbsTokens(lines[i]); // 全量采集："库@0x运行地址" -> "库+0x偏移"
+			l = annotateFuncTokens(l); // ①
 			l = annotateHotspot(l);					 // ③（① 已注释过的行末尾不再是 0x，不会重复匹配）
+			l = annotateHotspotRow(l);				 // ③ Markdown 表格版（第 1 节热点、第 6 节缺页位置）
 			auto it = lockRows.find(i);
 			if (it != lockRows.end() && !opt_.mapsFile.empty())
 				l = annotateLock(l, it->second); // ②（需 --maps）
@@ -90,6 +95,7 @@ class ReportResolver
 			for (auto& l : lines)
 				fixAddressNote(l);
 			mergeCountTables(lines);
+			mergeShareTables(lines);
 		}
 		if (opt_.waitReport)
 			dropReasonDetails(lines);
@@ -99,6 +105,8 @@ class ReportResolver
 
 		// 统计到标准错误
 		cerr << "符号目录: " << symfs_ << "（文件 " << index_.size() << "）\n";
+		if (!absTokens_.empty())
+			cerr << "运行地址（库@0x...）: " << absTotal_ << "，按 MMAP 记录换算成偏移: " << absConverted_ << "\n";
 		cerr << "① ③ 函数地址: " << funcTotal_ << "，解析到函数: " << funcNamed_ << "\n";
 		if (!missingLibs_.empty())
 		{
@@ -137,6 +145,151 @@ class ReportResolver
 	unordered_map<string, uint64_t> loadBase_; // 文件路径 -> 最低映射起始（加载基址）
 	set<string> missingLibs_;
 	size_t funcTotal_ = 0, funcNamed_ = 0, lockNamed_ = 0;
+	// MMAP 记录（--mmap-events）：库基名 -> 映射 (起始, 结束, 文件偏移)，进程不同但同一文件的都放在一起
+	struct Mmap
+	{
+		uint64_t start, end, pgoff;
+		int pid;
+	};
+	unordered_map<string, vector<Mmap>> absTokens_;
+	unordered_map<int, int> pidOfTid_; // FORK 记录：线程号 -> 进程号
+	size_t absTotal_ = 0, absConverted_ = 0;
+
+	// "... PERF_RECORD_MMAP2 pid/tid: [0xSTART(0xLEN) @ PGOFF ...]: prot /path" 或
+	// "... PERF_RECORD_MMAP pid/tid: [0xSTART(0xLEN) @ 0xPGOFF]: x /path"
+	void loadMmapEvents(const string& file)
+	{
+		ifstream in(file);
+		if (!in)
+		{
+			cerr << "警告：无法读取 --mmap-events 文件 " << file << "\n";
+			return;
+		}
+		string l;
+		while (getline(in, l))
+		{
+			size_t f = l.find("PERF_RECORD_FORK(");
+			int cp = 0, ct = 0, pp = 0, pt = 0;
+			if (f != string::npos && sscanf(l.c_str() + f, "PERF_RECORD_FORK(%d:%d):(%d:%d)", &cp, &ct, &pp, &pt) == 4)
+			{
+				pidOfTid_[ct] = cp;
+				continue;
+			}
+			size_t r = l.find("PERF_RECORD_MMAP");
+			size_t b = r == string::npos ? r : l.find('[', r);
+			size_t e = b == string::npos ? b : l.find("]: ", b);
+			if (e == string::npos)
+				continue;
+			unsigned long long st = 0, len = 0, off = 0;
+			int pid = 0, tid = 0;
+			if (sscanf(l.c_str() + b, "[%llx(%llx) @ %llx", &st, &len, &off) != 3 || len == 0 ||
+				sscanf(l.c_str() + r, "PERF_RECORD_MMAP%*[2] %d/%d", &pid, &tid) < 1)
+				pid = 0;
+			if (len == 0)
+				continue;
+			istringstream is(l.substr(e + 3));
+			string prot, path;
+			if (!(is >> prot))
+				continue;
+			getline(is, path);
+			path = trim(path);
+			if (path.empty() || path[0] != '/' || prot.find('x') == string::npos)
+				continue;
+			absTokens_[baseName(path)].push_back(Mmap{ st, st + len, off, pid });
+		}
+	}
+
+	// 文件是 ET_EXEC（地址就是链接地址）：1；ET_DYN：0；不知道：-1（符号目录里没有该文件时，名字带 .so 的按 ET_DYN）
+	int isExecFile(const string& lib)
+	{
+		string abs = matchFile(lib);
+		if (!abs.empty())
+		{
+			unsigned char h[18] = { 0 };
+			ifstream f(abs, ios::binary);
+			if (f.read((char*)h, sizeof(h)) && memcmp(h, "\x7f" "ELF", 4) == 0)
+				return h[16] == 2 && h[17] == 0 ? 1 : 0;
+		}
+		return lib.find(".so") != string::npos ? 0 : -1;
+	}
+
+	// 行中 "thread <名字>(<tid>)" 的线程所在的进程
+	set<int> linePids(const string& line) const
+	{
+		set<int> out;
+		for (size_t p = line.find("thread "); p != string::npos; p = line.find("thread ", p + 7))
+		{
+			size_t c = line.find(')', p), o = c == string::npos ? c : line.rfind('(', c);
+			if (o == string::npos || o < p)
+				continue;
+			string t = line.substr(o + 1, c - o - 1);
+			if (t.empty() || t.find_first_not_of("0123456789") != string::npos)
+				continue;
+			int tid = atoi(t.c_str());
+			auto it = pidOfTid_.find(tid);
+			out.insert(it != pidOfTid_.end() ? it->second : tid);
+		}
+		return out;
+	}
+
+	// "库@0x运行地址"：所有包含该地址的同一文件的映射换算出的偏移都相同时换成 "库+0x偏移"（库被不同进程映射到
+	// 不同地址、同一个运行地址可能对应不同偏移时保留原样）
+	string convertAbsTokens(const string& line)
+	{
+		string out;
+		size_t i = 0;
+		while (i < line.size())
+		{
+			size_t p = line.find("@0x", i);
+			if (p == string::npos)
+			{
+				out += line.substr(i);
+				break;
+			}
+			size_t s = p;
+			while (s > 0 && isLibChar(line[s - 1]))
+				s--;
+			size_t h = p + 3, e = h;
+			while (e < line.size() && isxdigit((unsigned char)line[e]))
+				e++;
+			string lib = line.substr(s, p - s);
+			auto m = absTokens_.find(lib);
+			if (s == p || e == h || m == absTokens_.end())
+			{
+				out += line.substr(i, h - i);
+				i = h;
+				continue;
+			}
+			absTotal_++;
+			uint64_t va = strtoull(line.substr(h, e - h).c_str(), nullptr, 16);
+			int exec = isExecFile(lib);
+			set<uint64_t> offs;
+			for (const Mmap& mp : m->second)
+				if (va >= mp.start && va < mp.end)
+					offs.insert(exec == 1 ? va : va - mp.start + mp.pgoff);
+			// 不同进程换算出不同偏移：同一行写了线程（"thread 名字(tid)"，第 8 节的 Where）时只看它所在进程的映射
+			if (offs.size() > 1)
+			{
+				set<int> pids = linePids(line);
+				set<uint64_t> own;
+				for (const Mmap& mp : m->second)
+					if (pids.count(mp.pid) && va >= mp.start && va < mp.end)
+						own.insert(exec == 1 ? va : va - mp.start + mp.pgoff);
+				if (!own.empty())
+					offs.swap(own);
+			}
+			out += line.substr(i, s - i);
+			if (exec >= 0 && offs.size() == 1)
+			{
+				out += lib + "+0x" + hexStr(*offs.begin());
+				absConverted_++;
+			}
+			else
+				out += line.substr(s, e - s);
+			i = e;
+		}
+		return out;
+	}
 
 	static string normDir(string d)
 	{
@@ -250,6 +403,16 @@ class ReportResolver
 	// resolve it on the host with addr2line ... or gdb "info symbol"; ..."。替换到下一个 ';' 为止
 	static void fixAddressNote(string& l)
 	{
+		// 第 1 节热点表下的说明
+		static const string hotNote = "(user space programs are stripped, only addresses are shown; function names and flame graph: see section 8)";
+		size_t h = l.find(hotNote);
+		if (h != string::npos)
+		{
+			l.replace(h, hotNote.size(),
+					  "(user space function names are resolved on the host with the symbol table, addresses that could not be "
+					  "resolved stay 0x...; call stacks and flame graph: see section 8)");
+			return;
+		}
 		static const string key = "lib+0xoffset is the address in the file";
 		size_t p = l.find(key);
 		if (p == string::npos)
@@ -363,6 +526,88 @@ class ReportResolver
 			out.push_back(m);
 		}
 		lines.swap(out);
+	}
+
+	// 按 '|' 拆 Markdown 表格行（不拆 "\|"），返回去掉首尾空格的各格；不是表格行时返回空
+	static vector<string> splitRow(const string& l)
+	{
+		vector<string> cells;
+		if (l.size() < 2 || l[0] != '|' || l.back() != '|')
+			return cells;
+		string cur;
+		for (size_t i = 1; i < l.size(); i++)
+		{
+			if (l[i] == '|' && l[i - 1] != '\\')
+			{
+				size_t x = cur.find_first_not_of(' '), y = cur.find_last_not_of(' ');
+				cells.push_back(x == string::npos ? string() : cur.substr(x, y - x + 1));
+				cur.clear();
+			}
+			else
+				cur += l[i];
+		}
+		return cells;
+	}
+
+	// 占比表 "| share | … | function (k = kernel) |"（第 1 节热点、第 6 节缺页位置）：同一函数内的不同地址
+	// 换成函数名后成了相同的行，合并成一行、占比相加，按占比从大到小重新排序；没有重复行的表不动
+	static void mergeShareTables(vector<string>& lines)
+	{
+		for (size_t i = 0; i + 1 < lines.size(); i++)
+		{
+			vector<string> h = splitRow(lines[i]);
+			if (h.size() < 3 || h[0] != "share" || h.back().rfind("function", 0) != 0)
+				continue;
+			size_t j = i + 2;
+			vector<pair<double, vector<string>>> rows;
+			bool ok = true;
+			for (; j < lines.size(); j++)
+			{
+				vector<string> c = splitRow(lines[j]);
+				if (c.empty())
+					break;
+				if (c.size() != h.size() || c[0].empty() || c[0].back() != '%')
+				{
+					ok = false;
+					break;
+				}
+				rows.emplace_back(atof(c[0].c_str()), vector<string>(c.begin() + 1, c.end()));
+			}
+			if (!ok || rows.empty())
+				continue;
+			vector<pair<double, vector<string>>> merged;
+			map<vector<string>, size_t> pos;
+			for (auto& r : rows)
+			{
+				auto it = pos.find(r.second);
+				if (it == pos.end())
+				{
+					pos[r.second] = merged.size();
+					merged.push_back(r);
+				}
+				else
+					merged[it->second].first += r.first;
+			}
+			if (merged.size() == rows.size())
+			{
+				i = j;
+				continue;
+			}
+			stable_sort(merged.begin(), merged.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+			vector<string> out;
+			for (auto& r : merged)
+			{
+				char pct[32];
+				snprintf(pct, sizeof(pct), "%.2f%%", r.first);
+				string l = string("| ") + pct;
+				for (auto& c : r.second)
+					l += " | " + c;
+				out.push_back(l + " |");
+			}
+			lines.erase(lines.begin() + i + 2, lines.begin() + j);
+			lines.insert(lines.begin() + i + 2, out.begin(), out.end());
+			i = i + 2 + out.size();
+		}
 	}
 
 	// 两列表格 "| 次数 | 位置 |"（第 2 节每个原因的用户态位置）：同一函数内的不同地址换成函数名后
@@ -489,6 +734,24 @@ class ReportResolver
 		if (!resolveFunc(m[1].str(), m[2].str(), func))
 			return line;
 		return line.substr(0, m.position(0)) + func;
+	}
+
+	// ③ Markdown 表格行 "| … | <库> | . | 0x<地址> |"（第 1 节 CPU hotspots、第 6 节缺页位置），
+	// 解析成功把最后一格换成函数名（函数名里的 | 转义）
+	string annotateHotspotRow(const string& line)
+	{
+		static const regex row(
+			R"(\|[ \t]*([A-Za-z_][\w.+\-]*)[ \t]*\|[ \t]*\.[ \t]*\|[ \t]*0x([0-9A-Fa-f]+)[ \t]*\|[ \t]*$)");
+		smatch m;
+		if (!regex_search(line, m, row))
+			return line;
+		string func;
+		if (!resolveFunc(m[1].str(), m[2].str(), func))
+			return line;
+		string f;
+		for (char c : func)
+			f += c == '|' ? string("\\|") : string(1, c);
+		return line.substr(0, m.position(0)) + "| " + m[1].str() + " | . | " + f + " |";
 	}
 
 	// ② 锁行：把裸锁地址解析成全局/静态变量名

@@ -24,10 +24,22 @@ void Analyzer::run()
 	printTopLists();
 	detect();
 	printFindings();
+	printSummary();
 	printCaveats();
 }
 
 const string& Analyzer::nm(int id) const { return ds.names.str(id); }
+
+// 分析结果汇总的“主要位置”：占比最大的业务函数；占比最大的线程（两者分别统计，不一定是同一组样本）。
+// 回溯中断时调用者是“（调用者未知…）”这样的占位名，只写线程
+static string whereOf(const string& caller, const string& thread)
+{
+	bool known = !caller.empty() && !startsWith(caller, "（");
+	string t = thread.empty() ? "" : "线程 " + thread;
+	if (!known)
+		return t;
+	return pretty(caller, 60) + (t.empty() ? "" : "；" + t);
+}
 
 bool Analyzer::isApp(const Stack& s, size_t i) const { return i > 0 && !s.k[i] && !isLibName(nm(s.f[i])); }
 
@@ -215,19 +227,33 @@ void Analyzer::printHeader() const
 	cout << "\n";
 }
 
-void Analyzer::printQuality() const
+void Analyzer::printQuality()
 {
 	cout << "## 一、数据质量检查\n\n";
 	vector<string> issues;
+	dataIssues.clear();
 
 	if (opt.offcpu)
 		; // 权重是微秒，不是样本个数
 	else if (W < 300)
+	{
 		issues.push_back("样本数只有 " + numStr(W) +
 						 " 个，统计意义很弱，小于 2% 的项基本可视为噪声。建议提高采样频率（-F "
 						 "199）、延长采集时间，并在业务繁忙时采集。");
+		dataIssues.push_back("样本数只有 " + numStr(W) + " 个，统计意义很弱：提高采样频率、延长采集时间，并在业务繁忙时采集");
+	}
 	else if (W < 1000)
+	{
 		issues.push_back("样本数 " + numStr(W) + " 个，偏少，结论只能作为方向参考，建议采集到几千个样本以上。");
+		dataIssues.push_back("样本数 " + numStr(W) + " 个，偏少，结论只能作为方向参考：采集到几千个样本以上");
+	}
+
+	if (ds.watchOn && ds.watchNoPid > 0)
+	{
+		issues.push_back("有 " + numStr((double)ds.watchNoPid) + " 个样本没有进程号（perf script 没有加 -F +pid），无法按 Target Process "
+						 "列表过滤，这些样本都计入了。用 gen_flame.sh 生成时会自动加上。");
+		dataIssues.push_back("部分样本没有进程号，无法按 Target Process 列表过滤：perf script 加 -F +pid");
+	}
 
 	// 未解析帧
 	double unresolvedLeaf = 0;
@@ -255,6 +281,8 @@ void Analyzer::printQuality() const
 		os << "。只显示库名说明 --symfs 中缺少该文件、文件是 strip 过的，或路径与板子上不一致；"
 			  "库内部的 static 函数在 strip 过的库里本来就无法还原。";
 		issues.push_back(os.str());
+		dataIssues.push_back(pctStr(unresolvedLeaf, W) + " 的采样点没有函数名（主要是 " + v[0].first +
+							 "）：在 --symfs 中补齐未 strip、与板子同版本的文件");
 	}
 
 	// libc 版本不匹配
@@ -277,6 +305,8 @@ void Analyzer::printQuality() const
 		issues.push_back("出现了 " + list + " 等通常不可能成为热点的 libc 函数（合计 " + pctStr(suspicious, W) +
 						 "），很可能是 symfs 中的 libc 与板子上的版本不一致，函数名被\"对错号\"。"
 						 "请直接使用从板子上拷贝的 libc，或核对两者的 Build ID。");
+		dataIssues.push_back("疑似 symfs 中的 libc 与板子上的版本不一致（" + pctStr(suspicious, W) +
+							 "），函数名可能对错：使用从板子上拷贝的 libc，或核对 Build ID");
 	}
 
 	// 栈底异常帧
@@ -302,6 +332,9 @@ void Analyzer::printQuality() const
 						 " 的样本用户态只有一层栈帧，调用者丢失。常见原因是采样点位于没有帧指针的库函数中"
 						 "（如 libc 的 qsort 回调、memcpy），或程序未用 -marm -mapcs-frame（ARM32）/ "
 						 "-fno-omit-frame-pointer 编译。");
+	if (W > 0 && shallow / W > 0.25)
+		dataIssues.push_back(pctStr(shallow, W) + " 的样本调用栈断裂、调用者丢失：程序用 -fno-omit-frame-pointer"
+												 "（ARM32 用 -marm -mapcs-frame）编译");
 
 	// 不合理调用链无法自动判定，给出提示
 	// ELF 符号解析情况
@@ -320,6 +353,8 @@ void Analyzer::printQuality() const
 			if (es.onlyDynsym.size() > 6)
 				os << " 等 " << es.onlyDynsym.size() << " 个";
 			os << "。";
+			dataIssues.push_back(to_string(es.onlyDynsym.size()) + " 个文件被完全 strip（如 " + es.onlyDynsym[0] +
+								 "），内部函数无法解析：部署时改用 strip --strip-debug");
 		}
 		if (!es.unreadable.empty())
 		{
@@ -329,9 +364,13 @@ void Analyzer::printQuality() const
 			if (es.unreadable.size() > 4)
 				os << " 等 " << es.unreadable.size() << " 个";
 			os << "。";
+			dataIssues.push_back(to_string(es.unreadable.size()) + " 个文件在符号目录中找不到（如 " + es.unreadable[0] +
+								 "）：检查 --symfs 设置");
 		}
 		issues.push_back(os.str());
 	}
+	if (es.addrFrames > 0)
+		dataIssues.push_back(to_string(es.addrFrames) + " 个栈帧只有地址、没有函数名：用 --resolve-addrs 配合 --symfs 换算");
 	if (es.addrFrames > 0)
 		issues.push_back(
 			"地址模式：" + to_string(es.addrFrames) +
@@ -340,6 +379,9 @@ void Analyzer::printQuality() const
 					? string("可用 --addr-list 导出地址清单，在主机上用 --resolve-addrs 配合 --symfs 换算成函数名。")
 					: "地址清单已导出到 " + opt.addrList +
 						  "，拷到主机后用 --resolve-addrs 配合 --symfs 换算成函数名。"));
+	if (es.enabled && es.mappings == 0 && W > 0 && unresolvedLeaf / W > 0.2)
+		dataIssues.push_back("输入中没有内存映射信息，用户态地址无法解析：用 perf script --show-mmap-events 重新生成，"
+							 "或用 --maps 指定采集时的 /proc/<PID>/maps");
 	if (es.enabled && es.mappings == 0 && W > 0 && unresolvedLeaf / W > 0.2)
 		issues.push_back("输入中没有内存映射信息，无法用 ELF 符号表解析用户态地址。请用 perf script --show-mmap-events "
 						 "重新生成输入，"
@@ -353,6 +395,17 @@ void Analyzer::printQuality() const
 	cout << "\n";
 }
 
+double Analyzer::cpuSeconds() const
+{
+	if (opt.offcpu)
+		return -1; // 权重是等待时间，没有 CPU 时间
+	if (ds.periodIsNs && ds.periodSum > 0)
+		return ds.periodSum / 1e9;
+	if (opt.freq > 0)
+		return W / opt.freq;
+	return -1;
+}
+
 void Analyzer::printOverview() const
 {
 	cout << "## 二、整体概况\n\n";
@@ -361,13 +414,7 @@ void Analyzer::printOverview() const
 		cout << "| off-CPU 时间（带调用栈的切换） | " << numStr(W / 1e6, 1) << " 秒 |\n";
 	else
 		cout << "| 样本数 | " << numStr(W) << " |\n";
-	double cpuSec = -1;
-	if (opt.offcpu)
-		; // 权重是等待时间，没有 CPU 时间
-	else if (ds.periodIsNs && ds.periodSum > 0)
-		cpuSec = ds.periodSum / 1e9;
-	else if (opt.freq > 0)
-		cpuSec = W / opt.freq;
+	double cpuSec = cpuSeconds();
 	if (cpuSec >= 0)
 		cout << "| CPU 时间 | 约 " << numStr(cpuSec, 2) << " 秒 |\n";
 	if (cpuSec >= 0 && opt.duration > 0)
@@ -384,7 +431,18 @@ void Analyzer::printOverview() const
 		cout << "| 采样点在内核中 | " << pctStr(kernelLeafW, W) << " |\n";
 		cout << "| 处于系统调用中 | " << pctStr(syscallW, W) << " |\n";
 	}
-	cout << "| 线程数 | " << threadW.size() << " |\n\n";
+	cout << "| 线程数 | " << threadW.size() << " |\n";
+	if (ds.watchOn)
+	{
+		string names;
+		for (auto& n : ds.watchNames)
+			names += (names.empty() ? "" : "、") + n;
+		cout << "| 统计范围 | 全量采集，只统计 Target Process 列表中的进程（" << names
+			 << "）、它们启动的子进程和内核线程；其他进程的 " << numStr(ds.watchSkipped) << " 个"
+			 << (opt.offcpu ? "带调用栈的切换" : "样本") << "（占全部的 " << pctStr(ds.watchSkipped, ds.watchSeen)
+			 << "）未计入 |\n";
+	}
+	cout << "\n";
 
 	if (cpuSec >= 0 && opt.duration > 0 && cpuSec / opt.duration < 0.2)
 		cout << "进程整体 CPU 占用较低，下面的热点是相对比例，优化后对整体 CPU 的绝对收益有限；"
@@ -967,9 +1025,11 @@ string Analyzer::kindOf(int id) const
 
 void Analyzer::addCallerDetails(Finding& f, const set<string>& targets) const
 {
-	for (auto& c : appCallers(targets))
+	auto callers = appCallers(targets);
+	for (auto& c : callers)
 		f.details.push_back("调用者 " + pretty(c.first, 90) + "：" + pctStr(c.second, W));
 	auto bt = byThread(targets);
+	f.where = whereOf(callers.empty() ? "" : callers[0].first, bt.empty() ? "" : bt[0].first);
 	if (!bt.empty())
 	{
 		string s = "所在线程：";
@@ -1014,6 +1074,7 @@ Finding Analyzer::waitFinding(const string& reason, const string& title) const
 	for (size_t i = 0; i < c.size() && i < 5; i++)
 		f.details.push_back("业务函数 " + pretty(c[i].first, 90) + "：" + numStr(c[i].second / 1e6, 2) + " 秒");
 	auto t = top(th);
+	f.where = whereOf(c.empty() ? "" : c[0].first, t.empty() ? "" : t[0].first);
 	if (!t.empty())
 	{
 		string x = "所在线程：";
@@ -1043,6 +1104,9 @@ void Analyzer::detectOffCpu()
 			f.advice = "等锁期间线程有活干不了。缩短持锁区（耗时操作、IO、日志、跨线程调用移到锁外），"
 					   "或把一把大锁拆成多把；结合 CPU 火焰图看持锁的一方在锁内做什么。";
 			f.effort = "中";
+			f.action = "缩短持锁区（耗时操作、IO、日志移到锁外），或把大锁拆成多把";
+			if (!lockSites.empty())
+				f.where = lockSites[0].kind + " " + pretty(lockSites[0].site, 60);
 			findings.push_back(f);
 		}
 	}
@@ -1054,6 +1118,7 @@ void Analyzer::detectOffCpu()
 			f.advice = "内核锁竞争常见于多个线程同时读写同一个文件或设备、频繁 mmap/munmap 或改变堆大小（mmap_sem）。"
 					   "看上面的业务函数在做什么系统调用，把并发访问改为由一个线程串行处理，或减少 mmap/munmap。";
 			f.effort = "中";
+			f.action = "对同一文件/设备的并发访问改由一个线程串行处理，减少 mmap/munmap";
 			findings.push_back(f);
 		}
 	}
@@ -1065,6 +1130,7 @@ void Analyzer::detectOffCpu()
 			f.advice = "线程在等读写 flash/文件系统（含 fsync、日志落盘）。把文件 IO 移到专门的线程，"
 					   "合并小块写入、减少 fsync 次数；处理消息或定时任务的线程中不要直接写文件。";
 			f.effort = "中";
+			f.action = "文件 IO 移到专门的线程，合并小块写入、减少 fsync";
 			findings.push_back(f);
 		}
 	}
@@ -1076,6 +1142,7 @@ void Analyzer::detectOffCpu()
 			f.advice = "访问的代码或文件映射页不在内存中，要从 flash 读入（内存紧张时页面被回收后再次访问也会这样）。"
 					   "检查可用内存和页缓存回收情况（瓶颈报告第 6 节），减少大文件 mmap，或在启动时预先访问关键数据。";
 			f.effort = "中";
+			f.action = "检查可用内存和页缓存回收，减少大文件 mmap 或预先访问关键数据";
 			findings.push_back(f);
 		}
 	}
@@ -1087,6 +1154,7 @@ void Analyzer::detectOffCpu()
 			f.advice = "线程可以运行但 CPU 被别的线程占着。看 CPU 火焰图和瓶颈报告第 4 节是谁在占 CPU；"
 					   "对时间敏感的线程可以提高优先级，或降低后台线程的优先级。";
 			f.effort = "中";
+			f.action = "找出占 CPU 的线程（CPU 火焰图），调整时间敏感线程和后台线程的优先级";
 			findings.push_back(f);
 		}
 	}
@@ -1112,6 +1180,7 @@ void Analyzer::detect()
 			f.advice = "gettid 每次都是一次系统调用。在线程入口获取一次并缓存（局部变量或 "
 					   "thread_local），不要在循环、日志或加锁路径中反复调用。";
 			f.effort = "很小";
+			f.action = "在线程入口获取一次线程号并缓存，不在循环和日志中反复调用";
 			findings.push_back(f);
 		}
 	}
@@ -1139,6 +1208,7 @@ void Analyzer::detect()
 			}
 			f.advice = "一个处理周期内只取一次时间并复用；对精度要求不高的地方可以用缓存的时间戳。";
 			f.effort = "小";
+			f.action = "一个处理周期内只取一次时间并复用";
 			findings.push_back(f);
 		}
 	}
@@ -1156,6 +1226,7 @@ void Analyzer::detect()
 			f.advice = "32 位 ARM 没有 64 位除法指令，int64/uint64 的 / 和 % 由软件实现，开销较大。常见于时间单位换算，"
 					   "可在一个周期内只换算一次、改用移位或乘法近似，或直接保持统一的时间单位避免除法。";
 			f.effort = "小";
+			f.action = "统一时间单位、每周期只换算一次，或改用移位/乘法代替 64 位除法";
 			findings.push_back(f);
 		}
 	}
@@ -1216,6 +1287,8 @@ void Analyzer::detect()
 		f.advice = "如果每个周期都对整个列表调用 qsort/std::sort，改用最小堆（std::priority_queue）或有序插入，"
 				   "只处理新增和到期的元素；同时检查比较函数本身是否有不必要的开销。";
 		f.effort = "中";
+		f.action = "用最小堆或有序插入代替每个周期对整个列表排序";
+		f.where = whereOf(n, mainThread);
 		findings.push_back(f);
 	}
 	// 5. 字符串为键的 map/unordered_map
@@ -1253,11 +1326,16 @@ void Analyzer::detect()
 			f.details.push_back("红黑树/哈希表（字符串键）相关：" + pctStr(w, W));
 			f.details.push_back("字符串比较/长度/构造/赋值（memcmp、strlen、std::string 等）自身：" + pctStr(strW, W));
 			for (auto& c : appCallers(rbNames))
+			{
 				f.details.push_back("查找发起者 " + pretty(c.first, 90) + "：" + pctStr(c.second, W));
+				if (f.where.empty())
+					f.where = whereOf(c.first, "");
+			}
 			f.advice =
 				"热点路径上按名字字符串查找属性/配置。可在初始化时把名字解析成索引、枚举或指针缓存，周期内直接访问；"
 				"避免为查找临时构造 std::string（可用 std::string_view 或透明比较器 std::less<>）。";
 			f.effort = "中";
+			f.action = "初始化时把名字解析成索引/指针并缓存，周期内直接访问";
 			findings.push_back(f);
 		}
 	}
@@ -1278,6 +1356,8 @@ void Analyzer::detect()
 					continue;
 				f.details.push_back("线程 " + bt.first + "：" + pctStr(bt.second, W) + "（占该线程 " +
 									(tw > 0 ? pctStr(bt.second, tw) : string("?")) + "）");
+				if (f.where.empty())
+					f.where = "线程 " + bt.first;
 			}
 			int dsId = ds.names.find("do_select");
 			if (dsId >= 0 && selfW[dsId] > 0)
@@ -1285,6 +1365,7 @@ void Analyzer::detect()
 			f.advice = "阻塞等待本身不耗 CPU，占比明显说明线程被频繁唤醒。检查 select/poll 的超时参数是否过短、"
 					   "是否在循环中配合 sleep 轮询，尽量改为较长超时或纯事件驱动。";
 			f.effort = "小";
+			f.action = "加长 select/poll 超时，或改为纯事件驱动，避免短超时轮询";
 			findings.push_back(f);
 		}
 	}
@@ -1304,6 +1385,7 @@ void Analyzer::detect()
 				"检查热点循环中的临时对象、std::string/std::vector 拷贝和 Json 对象构造；可通过 reserve、对象复用、"
 				"传引用或 move 减少分配。";
 			f.effort = "中";
+			f.action = "减少热点路径中的临时对象和拷贝（reserve、对象复用、传引用、move）";
 			findings.push_back(f);
 		}
 	}
@@ -1322,6 +1404,7 @@ void Analyzer::detect()
 			f.advice = "sem_trywait "
 					   "等非阻塞操作如果在循环中反复尝试，相当于忙等。检查是否存在轮询式加锁，以及锁的粒度和持有时间。";
 			f.effort = "中";
+			f.action = "去掉循环中的 trylock 式忙等，缩小锁粒度和持有时间";
 			findings.push_back(f);
 		}
 	}
@@ -1344,6 +1427,7 @@ void Analyzer::detect()
 			addCallerDetails(f, t);
 			f.advice = "检查是否在周期性路径中重复解析相同的 JSON 字符串，可解析一次后缓存结果。";
 			f.effort = "中";
+			f.action = "相同的 JSON 只解析一次并缓存结果";
 			findings.push_back(f);
 		}
 	}
@@ -1360,6 +1444,7 @@ void Analyzer::detect()
 		f.advice =
 			"进入内核本身有固定开销，处理掉上面占比最高的几类调用（gettid、轮询、取时间）后，这个比例会明显下降。";
 		f.effort = "—";
+		f.action = "处理上面占比最高的几类调用（gettid、轮询、取时间）后会随之下降";
 		findings.push_back(f);
 	}
 
@@ -1394,27 +1479,20 @@ void Analyzer::printFindings() const
 			cout << "- " << d << "\n";
 		cout << "\n建议：" << f.advice << "\n\n";
 	}
+	// 优化优先级在“六、分析结果汇总”的问题表中
+}
 
-	cout << "## 六、优化优先级\n\n";
-	// 按"占比 / 难度"排序：难度越小越优先
+vector<const Finding*> Analyzer::prioritized() const
+{
+	// 按"占比 / 难度"排序：难度越小越优先；难度为"—"的是汇总类规则，不算可以落实到代码的问题
 	auto cost = [](const string& e) { return e == "很小" ? 1.0 : e == "小" ? 1.5 : e == "中" ? 2.5 : 4.0; };
 	vector<const Finding*> v;
 	for (auto& f : findings)
 		if (f.effort != "—")
 			v.push_back(&f);
-	sort(v.begin(), v.end(),
+	stable_sort(v.begin(), v.end(),
 		[&](const Finding* a, const Finding* b) { return a->weight / cost(a->effort) > b->weight / cost(b->effort); });
-	if (v.empty())
-	{
-		cout
-			<< "没有可以直接落实到代码的优化项（只命中了汇总类规则）。如果报告缺少用户态函数名，补充符号后再分析。\n\n";
-		return;
-	}
-	cout << "| 优先级 | 问题 | 占比 | 改动难度 |\n| --- | --- | --- | --- |\n";
-	int r = 0;
-	for (auto* f : v)
-		cout << "| " << ++r << " | " << f->title << " | " << pctStr(f->weight, W) << " | " << f->effort << " |\n";
-	cout << "\n";
+	return v;
 }
 
 void Analyzer::printCaveats() const
@@ -1437,6 +1515,142 @@ void Analyzer::printCaveats() const
 		cout << "- 折叠栈输入中内核函数是按名字启发式识别的；使用 perf script "
 				"输出作为输入可以得到准确的内核/用户态区分。\n";
 	cout << "\n";
+}
+
+// 分析结果汇总（第六节，在说明之前）：把前面各节中需要解决与优化的问题集中列出，空闲等待、说明性内容不列
+void Analyzer::printSummary() const
+{
+	cout << "## 六、分析结果汇总\n\n";
+	vector<const Finding*> todo = prioritized();
+	vector<const Finding*> refs; // 汇总类规则，只作参考
+	for (auto& f : findings)
+		if (f.effort == "—")
+			refs.push_back(&f);
+
+	// 影响：CPU 热点为样本占比；off-CPU 为等待时间和占比（-C N 时加上全部切换估算）
+	auto impact = [&](const Finding& f)
+	{
+		if (!opt.offcpu)
+			return pctStr(f.weight, W);
+		string x = numStr(f.weight / 1e6, 2) + " 秒（" + pctStr(f.weight, W) + "）";
+		if (opt.switchPeriod > 1)
+			x += "，全部切换约 " + numStr(f.weight * opt.switchPeriod / 1e6, 1) + " 秒";
+		return x;
+	};
+	auto cell = [](string t)
+	{
+		// 表格单元格中的 | 会被当作分隔符
+		for (size_t p = 0; (p = t.find('|', p)) != string::npos; p += 2)
+			t.replace(p, 1, "\\|");
+		return t.empty() ? string("—") : t;
+	};
+
+	// CPU 热点：自身耗时高、但没有被任何规则覆盖的业务函数，需要结合火焰图人工确认
+	vector<pair<int, string>> manual; // 函数 id -> 主要线程
+	if (!opt.offcpu && W > 0)
+	{
+		double minW = W * max(5.0, opt.minPct) / 100;
+		vector<int> ids;
+		for (int id = 0; id < (int)N; id++)
+			if (selfW[id] >= minW && kindOf(id) == "业务" && !isEntry(id) && !threadW.count(nm(id)))
+				ids.push_back(id);
+		sort(ids.begin(), ids.end(), [&](int a, int b) { return selfW[a] > selfW[b]; });
+		for (int id : ids)
+		{
+			string name = pretty(nm(id), 60);
+			bool covered = false;
+			for (auto& f : findings)
+			{
+				if (f.where.find(name) != string::npos || f.title.find(name) != string::npos)
+					covered = true;
+				for (auto& d : f.details)
+					if (d.find(name) != string::npos)
+						covered = true;
+			}
+			if (covered)
+				continue;
+			map<string, double> th;
+			for (const auto& st : ds.stacks)
+				if (st.f.size() > 1 && st.f.back() == id)
+					th[nm(st.f[0])] += st.w;
+			string top;
+			double tw = 0;
+			for (auto& p : th)
+				if (p.second > tw)
+				{
+					tw = p.second;
+					top = p.first;
+				}
+			manual.push_back(make_pair(id, top));
+			if (manual.size() >= 3)
+				break;
+		}
+	}
+
+	// 结论
+	ostringstream c;
+	if (opt.offcpu)
+	{
+		if (todo.empty())
+			c << "没有发现需要解决的等待问题：等待主要是空闲线程等事件或定时 sleep，属于正常现象。";
+		else
+			c << "发现 " << todo.size() << " 类“有活在等”的等待需要解决（线程想干活却在等），建议按下表优先级处理。";
+	}
+	else
+	{
+		if (todo.empty() && manual.empty())
+			c << "没有发现需要优化的热点问题。";
+		else if (todo.empty())
+			c << "规则没有命中可以直接落实到代码的问题，有 " << manual.size() << " 个业务函数占用较高，需要结合火焰图确认。";
+		else
+			c << "发现 " << todo.size() << " 个需要优化的问题，建议按下表优先级处理"
+			  << (manual.empty() ? "" : "；另有 " + to_string(manual.size()) + " 个业务函数占用较高，需要人工确认") << "。";
+		double cpuSec = cpuSeconds();
+		if (cpuSec >= 0 && opt.duration > 0 && cpuSec / opt.duration < 0.2 && !(todo.empty() && manual.empty()))
+			c << "进程平均 CPU 占用只有单核约 " << numStr(100.0 * cpuSec / opt.duration, 1)
+			  << "%，优化对整体 CPU 的绝对收益有限，排查高负载或卡顿应在问题出现时采集。";
+	}
+	if (!dataIssues.empty())
+		c << "另有 " << dataIssues.size() << " 个数据问题会影响分析结果的可信度，建议先处理后重新采集分析。";
+	cout << "**结论**：" << c.str() << "\n\n";
+
+	if (!todo.empty())
+	{
+		cout << (opt.offcpu ? "### 需要解决的等待问题\n\n" : "### 需要优化的问题\n\n");
+		cout << "| 优先级 | 问题 | " << (opt.offcpu ? "等待时间" : "占比") << " | 主要位置 | 处理方法 | 改动难度 |\n"
+			 << "| --- | --- | --- | --- | --- | --- |\n";
+		int r = 0;
+		for (auto* f : todo)
+			cout << "| " << ++r << " | " << cell(f->title) << " | " << impact(*f) << " | " << cell(f->where) << " | "
+				 << cell(f->action.empty() ? f->advice : f->action) << " | " << f->effort << " |\n";
+		cout << "\n详细数据和完整建议见“五、规则检测结果”。\n\n";
+	}
+
+	if (!manual.empty())
+	{
+		cout << "### 需要人工确认的热点\n\n规则没有覆盖、但自身耗时达到 " << numStr(max(5.0, opt.minPct))
+			 << "% 的业务函数，结合 CPU 火焰图确认是否可以优化：\n\n";
+		for (auto& m : manual)
+			cout << "- " << pretty(nm(m.first)) << "：自身 " << pctStr(selfW[m.first], W)
+				 << (m.second.empty() ? "" : "（线程 " + m.second + "）") << "\n";
+		cout << "\n";
+	}
+
+	if (!dataIssues.empty())
+	{
+		cout << "### 影响分析结果的数据问题\n\n";
+		for (auto& d : dataIssues)
+			cout << "- " << d << "\n";
+		cout << "\n";
+	}
+
+	if (!refs.empty())
+	{
+		cout << "### 参考\n\n";
+		for (auto* f : refs)
+			cout << "- " << f->title << "（" << impact(*f) << "）：" << f->action << "\n";
+		cout << "\n";
+	}
 }
 
 bool Analyzer::writeAddrList(const string& path) const
