@@ -499,6 +499,45 @@ bool Symbolizer::parseMmapLine(const string& line)
 }
 
 // /proc/PID/maps：b6e00000-b6f2a000 r-xp 00000000 b3:02 1234   /lib/arm-linux-gnueabihf/libc-2.30.so
+bool Symbolizer::addMapsLine(const string& line, int pid)
+{
+	istringstream is(line);
+	string range, perms, off, dev, inode, path;
+	if (!(is >> range >> perms >> off >> dev >> inode))
+		return false;
+	getline(is, path);
+	path = trim(path);
+	if (perms.find('x') == string::npos)
+		return false;
+	size_t dash = range.find('-');
+	if (dash == string::npos)
+		return false;
+	try
+	{
+		Mapping m;
+		m.start = stoull(range.substr(0, dash), nullptr, 16);
+		m.end = stoull(range.substr(dash + 1), nullptr, 16);
+		m.pgoff = stoull(off, nullptr, 16);
+		m.pid = pid;
+		m.path = path;
+		addMapping(m);
+		return true;
+	}
+	catch (...)
+	{
+	}
+	return false;
+}
+
+string Symbolizer::fileAt(uint64_t ip) const
+{
+	for (const auto& p : maps_)
+		for (const auto& m : p.second)
+			if (ip >= m.start && ip < m.end)
+				return m.path;
+	return "";
+}
+
 bool Symbolizer::loadMapsFile(const string& file, int pid)
 {
 	ifstream in(file);
@@ -506,32 +545,7 @@ bool Symbolizer::loadMapsFile(const string& file, int pid)
 		return false;
 	string line;
 	while (getline(in, line))
-	{
-		istringstream is(line);
-		string range, perms, off, dev, inode, path;
-		if (!(is >> range >> perms >> off >> dev >> inode))
-			continue;
-		getline(is, path);
-		path = trim(path);
-		if (perms.find('x') == string::npos)
-			continue;
-		size_t dash = range.find('-');
-		if (dash == string::npos)
-			continue;
-		try
-		{
-			Mapping m;
-			m.start = stoull(range.substr(0, dash), nullptr, 16);
-			m.end = stoull(range.substr(dash + 1), nullptr, 16);
-			m.pgoff = stoull(off, nullptr, 16);
-			m.pid = pid;
-			m.path = path;
-			addMapping(m);
-		}
-		catch (...)
-		{
-		}
-	}
+		addMapsLine(line, pid);
 	return true;
 }
 
@@ -544,12 +558,29 @@ ElfFile* Symbolizer::getElf(const string& path)
 	ElfFile* r = nullptr;
 	if (ef->load(root_ + path, loadData_))
 		r = ef.get();
-	else
+	else if (!root_.empty())
 	{
-		// 符号目录中没有 ELF 文件时，找 export_syms.sh 导出的 <文件>.sym
-		ef = std::make_unique<ElfFile>();
-		if (!root_.empty() && ef->loadSym(root_ + path + ".sym"))
-			r = ef.get();
+		// 符号目录中没有 ELF 文件时，找 export_syms.sh 导出的 <文件>.sym。
+		// 板子上 glibc 等在 /lib/arm-linux-gnueabihf/（多架构目录），符号表包里在 /usr/lib/：
+		// 原路径找不到时按文件名到 /usr/lib、/lib 下再找
+		vector<string> cands{path};
+		size_t slash = path.rfind('/');
+		if (slash != string::npos && (path.compare(0, 5, "/lib/") == 0 || path.compare(0, 9, "/usr/lib/") == 0))
+		{
+			string base = path.substr(slash + 1);
+			for (const char* dir : {"/usr/lib/", "/lib/"})
+				if (dir + base != path)
+					cands.push_back(dir + base);
+		}
+		for (const auto& c : cands)
+		{
+			ef = std::make_unique<ElfFile>();
+			if ((c != path && ef->load(root_ + c, loadData_)) || ef->loadSym(root_ + c + ".sym"))
+			{
+				r = ef.get();
+				break;
+			}
+		}
 	}
 	cache_[path] = r ? std::move(ef) : nullptr;
 	return r;

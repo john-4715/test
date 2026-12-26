@@ -49,6 +49,7 @@ struct ElfStats
 	std::vector<std::string> onlyDynsym; // 只有动态符号表（被 strip）的文件
 	std::vector<std::string> unreadable; // 打不开或不是 ELF 的文件
 	size_t addrFrames = 0;				 // --addr 模式下以地址形式输出的栈帧数
+	size_t mapsFixed = 0;				 // 库为 [unknown]、按 --maps 找到所在库的栈帧数（perf record 读取 maps 超时）
 };
 
 // 被采集进程启动的子进程（--children），按命令链（如 "sh -> cp"）汇总
@@ -78,6 +79,7 @@ struct Dataset
 	bool watchOn = false;
 	std::vector<std::string> watchNames; // 列表中的进程名
 	double watchSkipped = 0;			 // 其他进程的样本（off-CPU：带调用栈的切换）个数，未计入
+	double watchIdle = 0;				 // swapper（pid 0，CPU 空闲）的样本个数，未计入
 	double watchSeen = 0;				 // 全部样本个数（计入的 + 未计入的）
 	size_t watchNoPid = 0;				 // 样本头没有进程号（perf script 没有 -F +pid），这些样本无法过滤
 

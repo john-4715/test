@@ -102,6 +102,29 @@ Frame InputParser::parseFrameLine(const string& line)
 	return fr;
 }
 
+InputParser::InputParser(const Options& opt, Symbolizer* sym) : opt_(opt), sym_(sym)
+{
+	// --maps-threads：每个文件每行第一列是线程号
+	string files = opt.mapsThreads;
+	size_t p = 0;
+	while (p <= files.size() && !files.empty())
+	{
+		size_t c = files.find(',', p);
+		string f = files.substr(p, c == string::npos ? string::npos : c - p);
+		ifstream in(f);
+		string line;
+		while (getline(in, line))
+		{
+			int tid = atoi(line.c_str());
+			if (tid > 0)
+				mapsTids_.insert(tid);
+		}
+		if (c == string::npos)
+			break;
+		p = c + 1;
+	}
+}
+
 void InputParser::addStack(Dataset& ds, const string& comm, vector<Frame>& leafFirst, double w) const
 {
 	if (!opt_.comm.empty() && comm != opt_.comm)
@@ -207,7 +230,7 @@ class WatchFilter
 			memo_.erase(pid);
 		}
 	}
-	// 进程是否计入：列表中的进程（名字前 15 个字符，与 comm 一样）及其子孙进程、内核线程、idle（样本的 pid 为 0）
+	// 进程是否计入：列表中的进程（名字前 15 个字符，与 comm 一样）及其子孙进程、内核线程（idle 的 pid 0 样本在调用处单独计数、不计入）
 	bool keep(int pid, int depth = 0)
 	{
 		if (pids_.count(pid) || (pid <= 0 && depth == 0))
@@ -444,6 +467,20 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 			if (inSample)
 			{
 				Frame fr = parseFrameLine(line);
+				// 库为 [unknown]：perf record 读取目标进程 maps 超时，没有共享库的映射记录。
+				// 按地址在 --maps 的映射中找到所在的库（只用于目标进程的线程，见 --maps-threads）
+				if (sym_ && !fr.kernel && fr.ip && (fr.dso.empty() || fr.dso == "[unknown]") && !opt_.mapsFile.empty() &&
+					(mapsTids_.empty() || mapsTids_.count(curTid)))
+				{
+					string file = sym_->fileAt(fr.ip);
+					if (!file.empty())
+					{
+						fr.dso = file;
+						if (fr.name == "[unknown]")
+							fr.name = "[" + baseName(file) + "]";
+						ds.elf.mapsFixed++;
+					}
+				}
 				// perf 未解析出函数名的用户态帧：用 ELF 符号表解析
 				if (sym_ && !fr.kernel && !fr.dso.empty() && fr.dso[0] == '/' && isUnresolved(fr.name) &&
 					!startsWith(baseName(fr.dso), "perf-"))
@@ -517,6 +554,11 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 			ds.watchSeen += 1;
 			if (curPid < 0)
 				ds.watchNoPid++;
+			else if (curPid == 0)
+			{
+				ds.watchIdle += 1; // swapper：CPU 空闲（idle 任务），不是进程，不计入
+				continue;
+			}
 			else if (!watch.keep(curPid))
 			{
 				ds.watchSkipped += 1; // 其他进程的样本：不计入（帧行因 inSample 为 false 被跳过）

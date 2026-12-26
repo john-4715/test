@@ -14,6 +14,7 @@
 #include "analyzer.h"
 #include "dataset.h"
 #include "elf_symbolizer.h"
+#include "except_report.h"
 #include "input_parser.h"
 #include "options.h"
 #include "report_resolver.h"
@@ -32,6 +33,10 @@ int main(int argc, char** argv)
 	// 地址清单换算模式：不需要输入文件
 	if (!opt.resolveAddrs.empty())
 		return resolveAddrList(opt);
+
+	// 异常报告模式：解析控制器的 ExceptLog.txt
+	if (!opt.exceptLog.empty())
+		return exceptReport(opt);
 
 	// 瓶颈报告就地解析模式：不需要输入文件
 	if (!opt.resolveReport.empty())

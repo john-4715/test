@@ -344,6 +344,9 @@ void Analyzer::printQuality()
 		ostringstream os;
 		os << "ELF 符号解析：perf 未能解析的用户态栈帧中，本工具解析成功 " << es.resolved << " 帧、失败 " << es.failed
 		   << " 帧（内存映射 " << es.mappings << " 条）。";
+		if (es.mapsFixed > 0)
+			os << "其中 " << es.mapsFixed << " 帧 perf 不知道所在的库（采集时 perf record 读取目标进程的 maps 超时，"
+			   << "没有共享库的映射记录），已按采集开始时保存的 maps.txt 找到所在的库再解析。";
 		if (!es.onlyDynsym.empty())
 		{
 			os << "以下文件只有动态符号表（已被完全 strip），内部函数无法解析，部署时改用 strip --strip-debug "
@@ -440,7 +443,12 @@ void Analyzer::printOverview() const
 		cout << "| 统计范围 | 全量采集，只统计 Target Process 列表中的进程（" << names
 			 << "）、它们启动的子进程和内核线程；其他进程的 " << numStr(ds.watchSkipped) << " 个"
 			 << (opt.offcpu ? "带调用栈的切换" : "样本") << "（占全部的 " << pctStr(ds.watchSkipped, ds.watchSeen)
-			 << "）未计入 |\n";
+			 << "）未计入";
+		if (ds.watchIdle > 0)
+			cout << "；CPU 空闲（swapper，pid 0）的 " << numStr(ds.watchIdle) << " 个"
+				 << (opt.offcpu ? "带调用栈的切换" : "样本") << "（" << pctStr(ds.watchIdle, ds.watchSeen) << "）也未计入，"
+				 << "下面的比例都是相对于计入部分的";
+		cout << " |\n";
 	}
 	cout << "\n";
 
@@ -1045,15 +1053,29 @@ bool Analyzer::over(double w) const { return W > 0 && 100.0 * w / W >= opt.minPc
 
 static const double OFFCPU_FLAG_US = 500e3; // 带调用栈的切换中某类等待合计 0.5 秒（-C N 时实际约 N 倍）
 
+// 替其他任务做磁盘 IO 的内核线程：文件系统日志、块设备层、工作队列
+static bool isIoKernelThread(const string& name)
+{
+	return name.rfind("jbd2/", 0) == 0 || name.rfind("kworker/", 0) == 0 || name.rfind("mmcqd/", 0) == 0 ||
+		   name.rfind("kblockd", 0) == 0 || name.rfind("flush-", 0) == 0 || name.rfind("writeback", 0) == 0;
+}
+
 Finding Analyzer::waitFinding(const string& reason, const string& title) const
 {
 	Finding f;
 	f.title = title;
 	map<string, double> th, callers;
+	// 磁盘写入主要是采集工具自己的 perf.data 时，内核 IO 线程的 IO / 内核锁等待不算应用的问题
+	bool skipIo = collectorIo() && (reason == "磁盘/文件 IO" || reason.rfind("内核锁", 0) == 0);
 	for (const auto& s : ds.stacks)
 	{
 		if (waitReason(s) != reason)
 			continue;
+		if (skipIo && isIoKernelThread(nm(s.f[0])))
+		{
+			collSkippedW += s.w;
+			continue;
+		}
 		f.weight += s.w;
 		th[nm(s.f[0])] += s.w;
 		for (size_t i = s.f.size() - 1; i >= 1; i--)
@@ -1462,6 +1484,16 @@ void Analyzer::detect()
 void Analyzer::printFindings() const
 {
 	cout << "## 五、规则检测结果\n\n";
+	if (opt.offcpu && opt.collectorKb > 0 && opt.diskWriteKb > 0)
+	{
+		cout << "采集窗口内写入最多的磁盘共写入 " << numStr(opt.diskWriteKb / 1024, 1) << " MB，其中约 "
+			 << numStr(opt.collectorKb / 1024, 1) << " MB（" << pctStr(min(opt.collectorKb, opt.diskWriteKb), opt.diskWriteKb)
+			 << "）是采集工具自己写的 perf.data";
+		if (collectorIo())
+			cout << "；jbd2、kworker 等内核 IO 线程的磁盘/文件 IO 和内核锁等待（带调用栈的切换中 "
+				 << numStr(collSkippedW / 1e6, 2) << " 秒）主要由它造成，不计入规则检测";
+		cout << "。\n\n";
+	}
 	if (findings.empty())
 	{
 		if (opt.offcpu)

@@ -24,6 +24,9 @@ void usage(const char* prog)
 		 << "                               到再回到 CPU 的时长（微秒）计权重，火焰图宽度表示等待时间\n"
 		 << "  --switch-period <N>          off-CPU：采集时 -C N（每 N 次切换记录 1 个调用栈），等待原因表增加按 N 还原的估算列\n"
 		 << "  --offcpu-totals <文件>       off-CPU：PerfMonitor 的 raw/offcpu.txt，线程表增加全部切换的精确睡眠/被抢占时间\n"
+		 << "  --collector-writes <K>:<D>   off-CPU：采集窗口内 PerfMonitor 自己写的 perf.data K KB、写入最多的磁盘共写 D KB；\n"
+		 << "                               K 占 D 一半以上时，jbd2、kworker 等内核 IO 线程的磁盘 IO / 内核锁等待是采集工具\n"
+		 << "                               造成的，不计入规则检测\n"
 		 << "  --children                   子进程合并：被采集进程 fork 出的子进程（system/popen 启动的 sh、cp 等）\n"
 		 << "                               不保留调用栈，按“启动它的线程;child process: sh -> cp;exec cp”合并，\n"
 		 << "                               报告中统计每个命令的启动次数。需要 perf script --show-task-events\n"
@@ -33,7 +36,10 @@ void usage(const char* prog)
 		 << "\n"
 		 << "ELF 符号解析（perf 无法解析用户态函数名时，由本工具读取 ELF 符号表解析）：\n"
 		 << "  --symfs <目录>               ELF 文件路径前缀，在板子上直接解析时不需要\n"
-		 << "  --maps <文件>                /proc/PID/maps 格式的内存映射文件\n"
+		 << "  --maps <文件>                /proc/PID/maps 格式的内存映射文件；perf script 中库为 [unknown] 的帧\n"
+		 << "                               （perf record 读取 maps 超时）按地址在其中找到所在的库再解析\n"
+		 << "  --maps-threads <文件,...>    --maps 只用于这些线程（PerfMonitor 的 raw/snap_*/threads，第一列是线程号），\n"
+		 << "                               避免把目标进程的映射用到它启动的子进程上\n"
 		 << "  --no-elf                     关闭 ELF 符号解析\n"
 		 << "  建议：perf script -i perf.data --show-mmap-events > out.perf\n"
 		 << "\n"
@@ -47,6 +53,12 @@ void usage(const char* prog)
 		 << "                               里没有内存映射的用户态位置是 \"库@0x运行地址\"，按记录换算成 \"库+0x偏移\" 再解析\n"
 		 << "  --wait-report                配合 --resolve-report：已有 perf-web 等待报告，第 2 节每个原因的线程和位置明细\n"
 		 << "                               （与等待报告重复）换成一行说明\n"
+		 << "\n"
+		 << "异常报告（控制器的 ExceptLog.txt：崩溃原因、出错位置、调用栈，?? 地址用符号表解析）：\n"
+		 << "  --except-log <文件>          PerfMonitor 结果目录中的 raw/ExceptLog.txt，配合 --symfs；结果写到标准输出\n"
+		 << "  --except-since <时间>        采集开始时间 \"YYYY-MM-DD HH:MM:SS\"，与 --except-until 之间的异常标 ★\n"
+		 << "  --except-until <时间>        采集结束时间\n"
+		 << "  --except-max <N>             最多列出 N 条异常的详情（默认 20，采集期间的总是列出）\n"
 		 << "  示例：板子上  perf_analyzer out.perf --addr-list addrs.txt > report.txt\n"
 		 << "        主机上  perf_analyzer --resolve-addrs addrs.txt --symfs <rootfs_partition_unstripped>\n"
 		 << "        主机上  perf_analyzer --resolve-report bottleneck_report.txt --symfs <未 strip rootfs> \\\n"
@@ -95,6 +107,12 @@ int parseOptions(int argc, char** argv, Options& opt)
 			opt.watchFile = next();
 		else if (a == "--switch-period")
 			opt.switchPeriod = stoi(next());
+		else if (a == "--collector-writes")
+		{
+			string v = next();
+			if (sscanf(v.c_str(), "%lf:%lf", &opt.collectorKb, &opt.diskWriteKb) != 2)
+				opt.collectorKb = opt.diskWriteKb = 0;
+		}
 		else if (a == "--offcpu-totals")
 			opt.offcpuTotals = next();
 		else if (a == "--no-elf")
@@ -103,6 +121,8 @@ int parseOptions(int argc, char** argv, Options& opt)
 			opt.symfs = next();
 		else if (a == "--maps")
 			opt.mapsFile = next();
+		else if (a == "--maps-threads")
+			opt.mapsThreads = next();
 		else if (a == "--mmap-events")
 			opt.mmapEvents = next();
 		else if (a == "--addr")
@@ -118,6 +138,14 @@ int parseOptions(int argc, char** argv, Options& opt)
 			opt.resolveReport = next();
 		else if (a == "--wait-report")
 			opt.waitReport = true;
+		else if (a == "--except-log")
+			opt.exceptLog = next();
+		else if (a == "--except-since")
+			opt.exceptSince = next();
+		else if (a == "--except-until")
+			opt.exceptUntil = next();
+		else if (a == "--except-max")
+			opt.exceptMax = stoi(next());
 		else if (a == "-h" || a == "--help")
 		{
 			usage(argv[0]);
@@ -132,7 +160,7 @@ int parseOptions(int argc, char** argv, Options& opt)
 		else
 			opt.input = a;
 	}
-	if (opt.input.empty() && opt.resolveAddrs.empty() && opt.resolveReport.empty())
+	if (opt.input.empty() && opt.resolveAddrs.empty() && opt.resolveReport.empty() && opt.exceptLog.empty())
 	{
 		usage(argv[0]);
 		return 1;

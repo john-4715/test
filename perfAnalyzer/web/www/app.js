@@ -6,7 +6,7 @@ const API_JOBS = 'cgi-bin/jobs.cgi';
 const API_SYMFS = 'cgi-bin/symfs.cgi';
 
 const STATE_TEXT = { queued: '排队中', running: '处理中', done: '完成', failed: '失败' };
-const TYPE_TEXT = { capture: '采集包', bottleneck: '瓶颈结果' };
+const TYPE_TEXT = { capture: '采集包', bottleneck: '瓶颈结果', except: '异常日志' };
 // 标签页 → 需要的结果文件
 const TAB_FILES = {
   flame: ['flame.svg'],
@@ -15,6 +15,7 @@ const TAB_FILES = {
   offcpu: ['offcpu_report.md'],
   perf: ['perf_report.md'],
   bottleneck: ['bottleneck_report.md'],
+  except: ['except_report.md'],
   info: ['info.txt'],
   log: [],
 };
@@ -410,6 +411,7 @@ function defaultTab(job) {
   if (outs.includes('flame.svg')) return 'flame';
   if (outs.includes('bottleneck_report.md')) return 'bottleneck';
   if (outs.includes('perf_report.md')) return 'perf';
+  if (outs.includes('except_report.md')) return 'except';
   return 'log';
 }
 
@@ -568,8 +570,9 @@ async function loadTab(job, tab) {
       setupFlameZoom(body);
       return;
     }
-    if (tab === 'perf' || tab === 'bottleneck' || tab === 'offcpu') {
-      const name = { perf: 'perf_report.md', bottleneck: 'bottleneck_report.md', offcpu: 'offcpu_report.md' }[tab];
+    if (tab === 'perf' || tab === 'bottleneck' || tab === 'offcpu' || tab === 'except') {
+      const name = { perf: 'perf_report.md', bottleneck: 'bottleneck_report.md', offcpu: 'offcpu_report.md',
+        except: 'except_report.md' }[tab];
       body.innerHTML = '<div class="muted">正在加载…</div>';
       const text = await fetchText(fileUrl(id, name));
       if (!stillShown()) return;

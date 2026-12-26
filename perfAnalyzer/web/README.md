@@ -12,6 +12,16 @@
 | --- | --- | --- |
 | `perf_capture.sh -z` | `<进程名>_<时间>/`：perf.data、kallsyms、info.txt | 火焰图、热点报告、采集信息 |
 | PerfMonitor / `perf_bottleneck.sh` 结果目录打包 | `<进程名>_bn_<时间>/`：raw/params、cpu/perf.data、mem/perf.data、offcpu/perf.data、bottleneck_report.md | 瓶颈报告；有 cpu/perf.data 时生成 CPU 火焰图和热点报告；有 mem/perf.data 时生成内存火焰图（缺页调用栈，显示新占用的内存在哪个线程、哪个函数里；进程用 system/popen 启动的子进程合并为“启动它的线程 → child process: sh -> cp → exec 程序”，热点报告中统计各命令的启动次数）；有 offcpu/perf.data 时生成 off-CPU 火焰图（线程离开 CPU 时的调用栈，宽度是等待时间）和等待报告（futex 等待分为互斥锁、读写锁、条件变量、信号量，互斥锁/读写锁按调用点列出；需要上传符号表，libpthread 的函数才能解析。等待原因表有按 -C N 还原的“全部切换估算”列，与瓶颈报告第 2 节一致。有等待报告时，瓶颈报告第 2 节每个原因的线程和位置明细与之重复，只保留一行指向等待报告；线程表按“有活在等”的时间排序，并附 raw/offcpu.txt 中全部切换的精确睡眠、被抢占秒数） |
+| 只有 `ExceptLog.txt` 的 .tar.gz | 控制器的 /data/System/SysLogs/ExceptLog.txt | 异常报告 |
+
+PerfMonitor 的数据包内还有 `raw/ExceptLog.txt`（控制器的异常日志），生成“异常报告”标签页（`perf_analyzer --except-log`）：
+每次崩溃的原因（缓冲区溢出、空指针、堆损坏、未捕获的 C++ 异常……）、出错位置和调用栈，gdb 显示为 ?? 的函数用上传的符号表解析，
+并与 gdb 解析出的函数名核对版本；按 info.txt 的开始时间和时长标出采集期间发生的崩溃（任务警告中提示）。
+
+包内没有 `bottleneck_report.md` 时（设备上生成报告被超时中断，或采集被打断后补打包），worker 在主机上补生成：
+用 perfAnalyzer 的 `make pm_report` 编译 G4 工程 `PerfMonitorProcess/BnReport.cpp` 的主机版本（`PM_SRC` 指定源码目录，
+默认 `/home/hejr/workspace/facsplat_sw/G4_small/source/PerfMonitorProcess`，源码更新后自动重新编译），对解压出的结果目录运行，
+报告与设备上 PerfMonitor 生成的一致（主机上不到 1 秒）；不可用时改用 `perf_bottleneck.sh -R`。任务说明中会注明“已在主机上补生成”。
 
 平台默认根据包内 info.txt 的内核架构自动识别（armv7l → SS，aarch64 → E3），也可以在上传时指定。
 用户态函数名由网页上传的符号表解析（见下节）；没有上传时火焰图中只有内核函数名，任务中会给出警告。

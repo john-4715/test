@@ -87,6 +87,13 @@ class Symbolizer
 	// 读取 /proc/PID/maps 格式的文件
 	bool loadMapsFile(const std::string& file, int pid = -1);
 
+	// 加入一行 /proc/PID/maps 格式的映射（只保留可执行映射），是可执行映射返回 true
+	bool addMapsLine(const std::string& line, int pid = -1);
+
+	// 地址所在的文件（任一已知的文件映射包含它），找不到返回空串。用于 perf script 中库为 [unknown] 的帧：
+	// perf record 读取目标进程 maps 超时（--proc-map-timeout）时没有库的映射记录，用 --maps 的映射补上
+	std::string fileAt(uint64_t ip) const;
+
 	// 解析地址：dso 为 perf script 中括号里的库路径，pid 未知时传 -1
 	bool resolve(uint64_t ip, const std::string& dso, int pid, std::string& name);
 

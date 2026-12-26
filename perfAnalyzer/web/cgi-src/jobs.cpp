@@ -40,6 +40,7 @@ static const OutFile OUT_FILES[] = {
     {"perf_report.md", "text/markdown; charset=utf-8"},
     {"bottleneck_report.md", "text/markdown; charset=utf-8"},
     {"offcpu_report.md", "text/markdown; charset=utf-8"},
+    {"except_report.md", "text/markdown; charset=utf-8"},
     {"info.txt", "text/plain; charset=utf-8"},
     {"gen_flame.log", "text/plain; charset=utf-8"},
     {"gen_flame_mem.log", "text/plain; charset=utf-8"},

@@ -8,12 +8,15 @@
 # 支持的压缩包：
 #   perf_capture.sh -z 生成的 <进程名>_<时间>.tar.gz          目录内有 perf.data、kallsyms、info.txt
 #   PerfMonitor / perf_bottleneck.sh 结果目录打包的 .tar.gz   目录内有 raw/params、cpu/perf.data、bottleneck_report.md
+#                                                            （没有时用 pm_report 在主机上补生成），
+#                                                            PerfMonitor 还有 raw/ExceptLog.txt（控制器的异常日志）
+#   只有 ExceptLog.txt 的 .tar.gz                            只生成异常报告
 #
 # 每个任务的结果：<数据目录>/jobs/<id>/
 #   meta.json     上传信息（upload.cgi 写入）
 #   status.json   处理状态：queued / running / done / failed，网页轮询显示
 #   out/          网页展示的文件：flame.svg、flame_mem.svg（内存缺页）、flame_offcpu.svg（off-CPU 时间）、offcpu_report.md（等待报告）、
-#                 perf_report.md、bottleneck_report.md、info.txt、
+#                 perf_report.md、bottleneck_report.md、except_report.md（异常报告）、info.txt、
 #                 gen_flame.log、gen_flame_mem.log、gen_flame_offcpu.log、worker.log
 #
 # 符号表（网页上“添加/替换/删除”G4 编译生成的 <rootfs>.syms.tar.gz，symfs.cgi 放入 incoming/symfs-<id>-add|del）：
@@ -35,6 +38,10 @@ ANALYZER_DIR=${ANALYZER_DIR:-/home/hejr/test/perfAnalyzer}
 GEN_FLAME=${GEN_FLAME:-$ANALYZER_DIR/script/gen_flame.sh}
 BOTTLENECK=${BOTTLENECK:-$ANALYZER_DIR/script/perf_bottleneck.sh}
 ANALYZER_BIN=${ANALYZER_BIN:-$ANALYZER_DIR/build/perf_analyzer}  # 用于解析瓶颈报告中的地址
+# PerfMonitor 报告生成器的主机版本（make pm_report，源码是 G4 工程的 PerfMonitorProcess）：
+# 包内没有 bottleneck_report.md 时（设备上生成报告被超时中断等）用它补生成
+PM_SRC=${PM_SRC:-/home/hejr/workspace/facsplat_sw/G4_small/source/PerfMonitorProcess}
+PM_REPORT_BIN=${PM_REPORT_BIN:-$ANALYZER_DIR/build/pm_report}
 FLAMEGRAPH=${FLAMEGRAPH:-/home/hejr/FlameGraph}
 MAX_JOBS=${MAX_JOBS:-50}               # 最多保留的任务数，超过时删除最旧的
 MAX_EXTRACT_MB=${MAX_EXTRACT_MB:-4096} # 解压后的总大小上限
@@ -175,9 +182,20 @@ process_job() {
             perfdir=$root
         fi
     fi
+    # 控制器的异常日志：PerfMonitor 结果目录的 raw/ExceptLog.txt，或只打包了 ExceptLog.txt 的压缩包
+    local exceptlog=""
+    if [ -n "$root" ] && [ -f "$root/raw/ExceptLog.txt" ]; then
+        exceptlog="$root/raw/ExceptLog.txt"
+    elif [ -z "$type" ]; then
+        exceptlog=$(find "$job/data" -maxdepth 4 -type f -name 'ExceptLog*.txt' | sort | head -n 1)
+        if [ -n "$exceptlog" ]; then
+            type=except
+            root=$(dirname "$exceptlog")
+        fi
+    fi
     if [ -z "$type" ]; then
         write_status "$job" state=failed step="识别数据" \
-            error="压缩包中没有 perf.data，也不是 perf_bottleneck.sh 的结果目录" finished="$(date '+%Y-%m-%d %H:%M:%S')"
+            error="压缩包中没有 perf.data，也不是 perf_bottleneck.sh 的结果目录或异常日志 ExceptLog.txt" finished="$(date '+%Y-%m-%d %H:%M:%S')"
         return
     fi
     log "类型 $type，数据目录 ${root#"$job/data/"}" >> "$wlog"
@@ -191,11 +209,27 @@ process_job() {
         cp "$perfdir/info.txt" "$job/out/info.txt" && outputs="info.txt"
     fi
 
-    # 瓶颈报告：优先用压缩包里的；只有旧版 report.txt 时用本地脚本重新生成 Markdown 版
-    if [ "$type" = bottleneck ]; then
-        if [ ! -f "$root/bottleneck_report.md" ] && [ -x "$BOTTLENECK" ]; then
-            write_status "$job" step="生成瓶颈报告"
-            "$BOTTLENECK" -R "$root" >> "$wlog" 2>&1 || true
+    # 瓶颈报告：优先用压缩包里的。没有时（设备上生成报告被超时中断、采集被打断后补打包，
+    # 或旧版只有 report.txt）在主机上补生成：先用 PerfMonitor 报告代码的主机版本（pm_report，
+    # 与固件中的报告一致，主机上不到 1 秒），不可用时用 perf_bottleneck.sh -R
+    if [ "$type" = bottleneck ] && [ ! -f "$root/bottleneck_report.md" ]; then
+        write_status "$job" step="生成瓶颈报告（包内没有，在主机上补生成）"
+        local made=""
+        if make -s -C "$ANALYZER_DIR" pm_report PM_SRC="$PM_SRC" >> "$wlog" 2>&1 && [ -x "$PM_REPORT_BIN" ]; then
+            if timeout 600 "$PM_REPORT_BIN" "$root" >> "$wlog" 2>&1 && [ -s "$root/bottleneck_report.md" ]; then
+                made=pm_report
+            else
+                log "pm_report 生成瓶颈报告失败" >> "$wlog"
+            fi
+        else
+            log "无法编译 pm_report（PM_SRC=$PM_SRC），改用 perf_bottleneck.sh" >> "$wlog"
+        fi
+        if [ -z "$made" ] && [ -x "$BOTTLENECK" ]; then
+            "$BOTTLENECK" -R "$root" >> "$wlog" 2>&1 && [ -s "$root/bottleneck_report.md" ] && made=perf_bottleneck.sh
+        fi
+        if [ -n "$made" ]; then
+            log "瓶颈报告由 $made 在主机上补生成" >> "$wlog"
+            notes=$(printf '%s%s%s' "$notes" "${notes:+$'\n'}" "压缩包中没有瓶颈报告（设备上生成报告时被中断），已在主机上用采集数据补生成")
         fi
     fi
 
@@ -327,6 +361,39 @@ process_job() {
             outputs="$outputs bottleneck_report.md"
         else
             warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "没有瓶颈报告（压缩包中没有 bottleneck_report.md，重新生成也失败）")
+        fi
+    fi
+
+    # 异常报告：perf_analyzer --except-log，用符号表把调用栈中 gdb 显示为 ?? 的地址解析成函数名；
+    # 有采集信息时（info.txt 的 Start time 和 duration）标出采集期间发生的异常
+    if [ -n "$exceptlog" ]; then
+        write_status "$job" step="生成异常报告"
+        local eopts=(--except-log "$exceptlog" --symfs "$(job_symfs)") start dur
+        if [ -f "$job/out/info.txt" ]; then
+            start=$(sed -n 's/^Start time: *//p' "$job/out/info.txt" | head -n 1)
+            dur=$(grep -o 'duration=[0-9]*' "$job/out/info.txt" | head -n 1 | cut -d= -f2)
+            if [ -n "$start" ] && date -d "$start" > /dev/null 2>&1; then
+                eopts+=(--except-since "$start")
+                [ -n "$dur" ] && eopts+=(--except-until "$(date -d "$start $dur seconds" '+%Y-%m-%d %H:%M:%S')")
+            fi
+        fi
+        if [ -x "$ANALYZER_BIN" ] && "$ANALYZER_BIN" "${eopts[@]}" > "$job/out/except_report.md" 2>> "$wlog" &&
+                [ -s "$job/out/except_report.md" ]; then
+            outputs="$outputs except_report.md"
+            local nrec nwin
+            nrec=$(sed -n 's/^| 异常记录 | \([0-9]*\) 条.*/\1/p' "$job/out/except_report.md" | head -n 1)
+            nwin=$(grep -c '^| [0-9]* | ★ ' "$job/out/except_report.md")
+            if [ "${nwin:-0}" -gt 0 ]; then
+                warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "采集期间有 $nwin 次进程崩溃，见“异常报告”")
+            elif [ "${nrec:-0}" -gt 0 ]; then
+                notes=$(printf '%s%s%s' "$notes" "${notes:+$'\n'}" "异常日志中有 $nrec 条较早的崩溃记录，见“异常报告”")
+            fi
+            grep -q '与固件版本不符' "$job/out/except_report.md" &&
+                warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "异常报告：符号表与崩溃时的固件版本不符，部分函数名无法解析")
+        else
+            rm -f "$job/out/except_report.md"
+            log "异常报告生成失败" >> "$wlog"
+            warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "异常报告生成失败，详见处理日志")
         fi
     fi
 

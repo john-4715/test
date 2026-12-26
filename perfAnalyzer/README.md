@@ -41,6 +41,47 @@ tid 按 raw/snap_*/threads 换成线程名）。两个选项都可以单独给 p
 
 网页服务的 worker 配置 `/etc/perf-web/perf-web.conf` 中 `ANALYZER_DIR` 指向本工程根目录。
 
+## PerfMonitor 报告生成器的主机版本（make pm_report）
+
+```sh
+make pm_report [PM_SRC=<G4_small/source/PerfMonitorProcess>]
+build/pm_report <PerfMonitor 结果目录>     # 写入 bottleneck_report.md/.txt 和 raw/flags.txt
+```
+
+直接编译 G4 工程中 PerfMonitor 的 `BnReport.cpp`、`BnUtil.cpp`（不依赖 dbus/glib/LibG4），与固件中 `PerfMonitor --report` 的结果一致。
+设备上报告生成很慢（nice 10、CPU 被占用时比主机慢上百倍），被超时中断时包内没有报告，但原始数据完整，用它在主机上补生成；
+perf-web 的 worker 自动使用。
+
+## 异常报告（--except-log）
+
+PerfMonitor 打包时把控制器的异常日志复制为结果目录中的 `raw/ExceptLog.txt`
+（`/data/System/SysLogs/ExceptLog.txt`，加上还没合并进去的 `ex_*.txt` 崩溃记录）。本模式把它整理成 Markdown 异常报告：
+
+```sh
+perf_analyzer --except-log raw/ExceptLog.txt --symfs <符号目录> \
+    [--except-since "2026-12-10 07:58:00" --except-until "2026-12-10 08:07:00"] > except_report.md
+```
+
+- 每条记录解析出进程、线程、信号、寄存器、内存映射（Map Data）、gdb 调用栈（Backtrace）和栈扫描的返回地址。
+- 调用栈里 gdb 显示为 `??` 的地址按记录中的 Map Data 换算成“库 + 文件偏移”，再用 `--symfs` 解析成函数名
+  （板子上 `/lib/arm-linux-gnueabihf/` 下的库在符号表包中按文件名到 `/usr/lib`、`/lib` 下找）。
+- **版本核对**：gdb 在板子上解析出名字的帧，与符号表的结果比较；不一致说明符号表不是这个固件编译的，该库只用 gdb 的结果，报告中标“符号表版本不符”。
+- 原因判断：`__chk_fail`/`__fortify_fail`（缓冲区溢出，指出是 sprintf/memcpy 等哪个函数）、`__stack_chk_fail`（栈溢出保护）、
+  `malloc_printerr`（堆损坏）、`__assert_fail`、未捕获的 C++ 异常、纯虚函数调用；没有这些时按信号判断
+  （SIGSEGV 的 fault_address 小于 0x1000 为空指针访问，等于 pc 为跳转到无效地址……）。
+- 出错位置是崩溃栈中第一个不属于 glibc、libstdc++、看门狗的函数；静态函数解析不了时写成“调用者 调用的函数”。
+- 按 SSWatchdog::action_ProcessTerminate() 的写法处理：
+  - gdb 输出按 128 字节分块写入，长的 C++ 帧被拆成多行，正好 127 个字符的行与下一行拼接；
+  - `thread apply all backtrace` 输出所有线程：按 LWP 等于记录中的 Thread ID 找崩溃线程，其他线程列成表（停在哪里），所有线程的帧都参与符号表版本核对；
+  - Signal Data 的文字由 getSignalCodeString() 给出，它不区分信号（SIGSEGV/SIGBUS/SIGFPE 的说明常常不对），改按 si_signo + si_code 数值解释（SEGV_MAPERR/ACCERR、SI_TKILL……；si_code 日志中是无符号数）；
+  - 记录名是 ex_<PID> 时（CGI 等不受监控的进程）进程名取 Map Data 中的可执行文件；SSWatchdog 自己的记录会注明系统随后重启；
+  - SIGSEGV/SIGBUS 的 fault_address 按 Map Data 判断落在哪里：空指针、主线程 [stack] 下方或线程栈保护页（栈溢出）、只读映射（写只读内存）、不可执行映射、没有映射；ARM 的 trap_no 0xe + error_code bit 11 区分读/写，pc 等于 fault_address 为执行；
+  - pc、lr 解析成函数；没有 gdb 调用栈时（gdb 没能运行），出错位置依次取 pc、lr 所在的业务代码、看门狗栈扫描（只有 SIGABRT 才有）标出的 throw/abort site，或从 Stack Data 中找出的代码地址（过滤 .rodata 数据），glibc 检查函数（__sprintf_chk 等）外面的第一个业务函数优先；
+  - 旧版看门狗只转储主线程的 [stack]，其他线程崩溃时没有栈数据，报告中注明；
+  - 新版看门狗（SSWatchdog.cpp 已修改）记录 kill/tgkill/sigqueue 信号的发送者（si_pid、si_uid、Sender），报告中显示并据此给出建议；“ERROR: unable to run gdb”时注明看门狗无法启动 gdb。
+- 报告分三部分：结论表（新的在前，`--except-since/--except-until` 之间的标 ★）、相同异常汇总（进程、原因、位置相同的合并计数）、
+  每条异常的详情（最多 `--except-max` 条，默认 20，采集期间的总是列出）。
+
 ## 解析瓶颈报告（--resolve-report）
 
 PerfMonitor（G4 工程）生成的瓶颈报告 `bottleneck_report.txt` 里，板子上 strip 过的用户态

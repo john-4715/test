@@ -38,6 +38,8 @@ class Analyzer
 	const Options& opt;
 	size_t N;
 	double W = 0;
+	mutable double collSkippedW = 0; // 采集工具写盘造成的内核 IO 线程等待（未计入规则检测）
+	bool collectorIo() const { return opt.collectorKb > 0 && opt.diskWriteKb > 0 && opt.collectorKb >= 0.5 * opt.diskWriteKb; }
 
 	std::vector<double> selfW, inclW;
 	std::map<std::string, double> threadW;

@@ -291,6 +291,22 @@ kernel_rel=""
 log "平台 $PLATFORM（$PLATFORM_DESC），符号目录 $SYMFS"
 log "数据 $DATA，时长 ${DURATION} 秒"
 
+# perf record 没有正常结束（被 SIGKILL，例如旧版 PerfMonitor 停止 offcpu 记录时等待不够）时，
+# perf.data 头部的数据长度是 0，perf script 拒绝读取（"data size field is 0"）。已写入的记录是完整的：
+# 复制一份、把数据长度改成文件的剩余部分再用（原文件不动）
+data_size=$(python3 -c 'import struct,sys
+h=open(sys.argv[1],"rb").read(56)
+print(struct.unpack("<Q",h[48:56])[0] if h[:8]==b"PERFILE2" and len(h)==56 else -1)' "$DATA" 2> /dev/null)
+if [ "$data_size" = 0 ]; then
+    mkdir -p "$OUT_DIR"
+    cp "$DATA" "$OUT_DIR/perf.data.repaired" &&
+        python3 -c 'import os,struct,sys
+p=sys.argv[1]
+f=open(p,"r+b"); off=struct.unpack("<Q",f.read(48)[40:48])[0]
+f.seek(48); f.write(struct.pack("<Q",os.path.getsize(p)-off)); f.close()' "$OUT_DIR/perf.data.repaired" &&
+        { warn "perf.data 没有正常结束（perf record 被强制停止），已按文件大小修复头部后使用，最后一段数据可能不完整"; DATA="$OUT_DIR/perf.data.repaired"; }
+fi
+
 # perf.data 中没有样本（例如采集期间进程没有缺页）时没有火焰图可生成，不算失败。
 # 只读第一个样本的线程号，有样本时 head 读到一行就结束；为空时再确认 perf script 是正常结束而不是出错
 if [ -z "$(perf script --force -i "$DATA" -F tid 2> /dev/null | head -n 1)" ] &&
@@ -315,6 +331,20 @@ if grep -qx "SYSTEM=1" "$RAW_DIR/params" 2> /dev/null && [ -s "$RAW_DIR/watch.tx
     WATCH_FLAGS="--watch $(cd "$RAW_DIR" && pwd)/watch.txt"
     log "全量采集：只统计 Target Process 列表中的进程（raw/watch.txt）"
 fi
+# PerfMonitor 进程采集：perf record 开始时读取目标进程 maps 超时（record.log 中 "maps time out"）时，
+# 共享库没有映射记录，库里的地址在 perf script 中是 [unknown]。用采集开始时保存的 maps.txt 补上，
+# 只用于目标进程自己的线程（raw/snap_*/threads 第一列），不用到它启动的子进程上
+if [ -s "$DATA_DIR/maps.txt" ] && ! grep -qx "SYSTEM=1" "$RAW_DIR/params" 2> /dev/null; then
+    maps_flags="--maps $(cd "$DATA_DIR" && pwd)/maps.txt"
+    tids=""
+    for f in "$RAW_DIR/snap_start/threads" "$RAW_DIR/snap_end/threads"; do
+        [ -s "$f" ] && tids="$tids${tids:+,}$(cd "$(dirname "$f")" && pwd)/threads"
+    done
+    [ -n "$tids" ] && maps_flags="$maps_flags --maps-threads $tids"
+    WATCH_FLAGS="$WATCH_FLAGS $maps_flags"
+    grep -q 'maps time out' "$DATA_DIR/record.log" 2> /dev/null &&
+        warn "采集时 perf record 读取目标进程的 maps 超时，库函数用 maps.txt 补充解析"
+fi
 
 OFFCPU_ARGS=()
 if [ "$OFFCPU_MODE" -eq 1 ]; then
@@ -325,6 +355,18 @@ if [ "$OFFCPU_MODE" -eq 1 ]; then
     [ -n "$PERIOD" ] && AFLAGS="$AFLAGS --switch-period $PERIOD"
     TOTALS="$DATA_DIR/../raw/offcpu.txt"
     [ -f "$TOTALS" ] && AFLAGS="$AFLAGS --offcpu-totals $(cd "$(dirname "$TOTALS")" && pwd)/offcpu.txt"
+    # 并发模式（info.txt 的 mode=concurrent）下 perf.data 是在统计窗口内写的：算出它占磁盘写入的比例，
+    # 主要是它时 jbd2、kworker 的 IO 等待由采集工具造成，规则检测不计入（与瓶颈报告第 2、3 节一致）
+    RES_DIR="$DATA_DIR/.."
+    if grep -q "mode=concurrent" "$RES_DIR/info.txt" 2> /dev/null &&
+       [ -f "$RAW_DIR/snap_start/diskstats" ] && [ -f "$RAW_DIR/snap_end/diskstats" ]; then
+        COLL_KB=$(for f in "$RES_DIR"/cpu/perf.data "$RES_DIR"/mem/perf.data "$RES_DIR"/offcpu/perf.data; do
+                      [ -f "$f" ] && stat -c %s "$f"; done | awk '{s += $1} END {printf "%.0f", s / 1024}')
+        DISK_KB=$(awk 'NR == FNR { if (NF >= 14) w[$3] = $10; next }
+                       NF >= 14 && ($3 in w) && $3 !~ /^(loop|ram|zram)/ { d = ($10 - w[$3]) / 2; if (d > m) m = d }
+                       END { printf "%.0f", m }' "$RAW_DIR/snap_start/diskstats" "$RAW_DIR/snap_end/diskstats")
+        [ "${COLL_KB:-0}" -gt 0 ] && [ "${DISK_KB:-0}" -gt 0 ] && AFLAGS="$AFLAGS --collector-writes $COLL_KB:$DISK_KB"
+    fi
     OFFCPU_ARGS=("PERF_SCRIPT_EXTRA=--show-switch-events $WATCH_EXTRA" "ANALYZER_FLAGS=$AFLAGS $WATCH_FLAGS"
                  "FLAME_FLAGS=--colors io --countname us")
 # 内存缺页：进程 system/popen 启动的子进程（sh、cp 等）的缺页多在动态链接器加载程序时，

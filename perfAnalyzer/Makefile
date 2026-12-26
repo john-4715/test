@@ -1,7 +1,7 @@
 # Makefile for perf_analyzer（多文件版本）
 #
 # 源文件：main.cpp options.cpp string_utils.cpp symbol_rules.cpp dataset.cpp input_parser.cpp analyzer.cpp
-#         elf_symbolizer.cpp addr_resolver.cpp report_resolver.cpp
+#         elf_symbolizer.cpp addr_resolver.cpp report_resolver.cpp except_report.cpp
 #
 # 常用命令：
 #   make                    编译（Release）
@@ -17,7 +17,7 @@
 TARGET        := perf_analyzer
 SRCS          := main.cpp options.cpp string_utils.cpp symbol_rules.cpp \
                  dataset.cpp input_parser.cpp analyzer.cpp elf_symbolizer.cpp \
-                 addr_resolver.cpp report_resolver.cpp
+                 addr_resolver.cpp report_resolver.cpp except_report.cpp
 BUILD_DIR     := build
 OBJS          := $(addprefix $(BUILD_DIR)/,$(SRCS:.cpp=.o))
 DEBUG_OBJS    := $(addprefix $(BUILD_DIR)/debug/,$(SRCS:.cpp=.o))
@@ -45,7 +45,12 @@ ANALYZER_FLAGS ?=              # off-CPU 数据：--offcpu
 FLAME_FLAGS   ?=               # 传给 flamegraph.pl，off-CPU 数据：--colors io --countname us
 OUT_DIR       ?= report
 
-.PHONY: all release debug clean install uninstall report help
+# ---- pm_report：PerfMonitor 报告生成器的主机版本（G4 工程 PerfMonitorProcess 的源码）----
+PM_SRC        ?= /home/hejr/workspace/facsplat_sw/G4_small/source/PerfMonitorProcess
+PM_SRCS       := $(PM_SRC)/BnReport.cpp $(PM_SRC)/BnUtil.cpp
+PM_HDRS       := $(wildcard $(PM_SRC)/Bn*.h)
+
+.PHONY: all release debug clean install uninstall report help pm_report
 
 all: release
 
@@ -72,6 +77,13 @@ $(BUILD_DIR)/$(TARGET)_debug: $(DEBUG_OBJS)
 
 $(BUILD_DIR)/debug/%.o: %.cpp | $(BUILD_DIR)/debug
 	$(CXX) $(CXXSTD) $(DEBUG_FLAGS) $(WARNFLAGS) -MMD -MP -c -o $@ $<
+
+# perf-web 用它给没有 bottleneck_report.md 的 PerfMonitor 结果补生成报告；G4 源码更新后自动重新编译
+pm_report: $(BUILD_DIR)/pm_report
+
+$(BUILD_DIR)/pm_report: tools/pm_report.cpp $(PM_SRCS) $(PM_HDRS) | $(BUILD_DIR)
+	@test -f $(PM_SRC)/BnReport.cpp || { echo "找不到 PerfMonitor 源码: $(PM_SRC)（make pm_report PM_SRC=<G4_small/source/PerfMonitorProcess>）"; exit 1; }
+	$(CXX) -std=gnu++11 $(CXXFLAGS) -w -I$(PM_SRC) -o $@ tools/pm_report.cpp $(PM_SRCS)
 
 $(BUILD_DIR) $(BUILD_DIR)/debug:
 	@mkdir -p $@
@@ -114,6 +126,7 @@ clean:
 
 help:
 	@echo "make                 编译"
+	@echo "make pm_report       编译 PerfMonitor 报告生成器的主机版本（PM_SRC=<G4 PerfMonitorProcess 目录>）"
 	@echo "make debug           编译调试版本"
 	@echo "make clean           清理"
 	@echo "make install         安装到 $(PREFIX)/bin"
