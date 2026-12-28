@@ -1,22 +1,22 @@
 #!/bin/bash
-# uninstall.sh - 卸载 setup.sh 安装的 perf 火焰图分析网页服务（单独使用，不需要完整安装包）
+# uninstall.sh - uninstall the perf flame graph analysis web service installed by setup.sh (standalone, no full bundle needed)
 #
-# 默认删除：
-#   网页服务    /var/www/html/perf、lighttpd 配置 20-perf-web.conf（mod_cgi 保持启用）
-#   worker      perf-web-worker.{path,service}、/usr/local/lib/perf-web、/etc/perf-web
-#   程序        /opt/perf-web（perfAnalyzer、FlameGraph、perf）
-#   perf 链接   /usr/local/bin/perf（只在指向 /opt/perf-web 时删除）
-# 默认保留（用选项删除）：
-#   任务数据和网页上传的符号表  /var/lib/perf-web          --purge
-#   交叉编译工具链                /opt/<工具链名称>          --toolchain
-# 不卸载 apt 安装的软件包（lighttpd、g++ 等，其他程序可能也在用）。
+# Deleted by default:
+#   web service  /var/www/html/perf, lighttpd configuration 20-perf-web.conf (mod_cgi stays enabled)
+#   worker       perf-web-worker.{path,service}, /usr/local/lib/perf-web, /etc/perf-web
+#   programs     /opt/perf-web (perfAnalyzer, FlameGraph, perf)
+#   perf link    /usr/local/bin/perf (deleted only when it points to /opt/perf-web)
+# Kept by default (delete with an option):
+#   job data and symbol tables uploaded in the web page  /var/lib/perf-web          --purge
+#   cross toolchain                                      /opt/<toolchain name>      --toolchain
+# Packages installed with apt (lighttpd, g++, etc.) are not removed; other programs may use them too.
 #
-# 用法：
-#   sudo ./uninstall.sh                  卸载，保留任务数据和工具链
-#   sudo ./uninstall.sh --purge          同时删除任务数据和上传的符号表
-#   sudo ./uninstall.sh --all            同时删除任务数据和交叉编译工具链
-#   sudo ./uninstall.sh --toolchain      同时删除交叉编译工具链
-#   加 -y 不询问确认
+# Usage:
+#   sudo ./uninstall.sh                  uninstall, keep job data and toolchain
+#   sudo ./uninstall.sh --purge          also delete job data and uploaded symbol tables
+#   sudo ./uninstall.sh --all            also delete job data and the cross toolchain
+#   sudo ./uninstall.sh --toolchain      also delete the cross toolchain
+#   add -y to skip the confirmation
 
 set -uo pipefail
 
@@ -27,7 +27,7 @@ ETC_DIR=/etc/perf-web
 WORKER_CONF=$ETC_DIR/perf-web.conf
 LIGHTTPD_CONF=/etc/lighttpd/conf-available/20-perf-web.conf
 UNITS="perf-web-worker.path perf-web-worker.service"
-# setup.sh 安装到 /opt 下的交叉编译工具链（build_package.sh 生成卸载包时按实际打包的工具链改写这一行）
+# Cross toolchains installed under /opt by setup.sh (build_package.sh rewrites this line with the toolchains actually packed)
 TOOLCHAINS="arm-buildroot-linux-gnueabihf_sdk-buildroot"
 
 PURGE=0
@@ -35,8 +35,8 @@ DEL_TOOLCHAIN=0
 YES=0
 
 log()  { echo "[$(date '+%H:%M:%S')] $*"; }
-warn() { echo "[$(date '+%H:%M:%S')] 警告: $*" >&2; }
-die()  { echo "[$(date '+%H:%M:%S')] 错误: $*" >&2; exit 1; }
+warn() { echo "[$(date '+%H:%M:%S')] WARNING: $*" >&2; }
+die()  { echo "[$(date '+%H:%M:%S')] ERROR: $*" >&2; exit 1; }
 usage() { sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
@@ -46,26 +46,26 @@ while [ $# -gt 0 ]; do
         --all) PURGE=1; DEL_TOOLCHAIN=1 ;;
         -y|--yes) YES=1 ;;
         -h|--help) usage; exit 0 ;;
-        *) usage; die "未知参数：$1" ;;
+        *) usage; die "unknown argument: $1" ;;
     esac
     shift
 done
 
-[ "$(id -u)" -eq 0 ] || die "请用 root 运行：sudo $0 $*"
+[ "$(id -u)" -eq 0 ] || die "run as root: sudo $0 $*"
 
-# 数据目录：以 worker 配置为准，只接受 /var/lib 下的路径，避免配置异常时误删
+# Data directory: taken from the worker configuration, only paths under /var/lib are accepted, to avoid deleting the wrong thing when the configuration is broken
 DATA_DIR=/var/lib/perf-web
 if [ -f "$WORKER_CONF" ]; then
     d=$(sed -n 's/^DATA_DIR=//p' "$WORKER_CONF" | tail -n 1 | tr -d '"'"'"' ')
     case "$d" in
         /var/lib/?*) case "$d" in *..*) ;; *) DATA_DIR=$d ;; esac ;;
         "") ;;
-        *) warn "配置中的 DATA_DIR=$d 不在 /var/lib 下，--purge 时只删除默认的 $DATA_DIR" ;;
+        *) warn "DATA_DIR=$d in the configuration is not under /var/lib, --purge deletes only the default $DATA_DIR" ;;
     esac
 fi
 
 # ---------------------------------------------------------------------------
-# 列出将要删除的内容
+# List what will be deleted
 # ---------------------------------------------------------------------------
 targets=()
 for p in "$WEB_DEST" "$LIB_DIR" "$ETC_DIR" "$LIGHTTPD_CONF" "$PREFIX"; do
@@ -89,37 +89,37 @@ if [ "$DEL_TOOLCHAIN" -eq 1 ]; then
 fi
 
 if [ ${#targets[@]} -eq 0 ]; then
-    log "没有找到已安装的 perf 火焰图分析服务，无需卸载"
+    log "No installed perf flame graph analysis service found, nothing to uninstall"
     exit 0
 fi
 
-echo "将删除："
+echo "Will delete:"
 for t in "${targets[@]}"; do
     if [ -d "$t" ] && [ ! -L "$t" ]; then
-        echo "    $t（$(du -sh "$t" 2>/dev/null | cut -f1)）"
+        echo "    $t ($(du -sh "$t" 2>/dev/null | cut -f1))"
     else
         echo "    $t"
     fi
 done
-echo "将保留："
-[ "$PURGE" -eq 1 ] || { [ -d "$DATA_DIR" ] && echo "    $DATA_DIR（任务数据、上传的符号表；删除用 --purge）"; }
+echo "Will keep:"
+[ "$PURGE" -eq 1 ] || { [ -d "$DATA_DIR" ] && echo "    $DATA_DIR (job data, uploaded symbol tables; delete with --purge)"; }
 if [ "$DEL_TOOLCHAIN" -eq 0 ]; then
     for tc in $TOOLCHAINS; do
-        [ -d "/opt/$tc" ] && echo "    /opt/$tc（交叉编译工具链；删除用 --toolchain）"
+        [ -d "/opt/$tc" ] && echo "    /opt/$tc (cross toolchain; delete with --toolchain)"
     done
 fi
-echo "    apt 安装的软件包（lighttpd、g++ 等）"
+echo "    packages installed with apt (lighttpd, g++, etc.)"
 
 if [ "$YES" -eq 0 ]; then
-    [ -t 0 ] || die "非交互运行时请加 -y 确认"
-    read -r -p "确认卸载？[y/N] " ans
-    case "$ans" in y|Y|yes|YES) ;; *) log "已取消"; exit 0 ;; esac
+    [ -t 0 ] || die "when not running interactively, add -y to confirm"
+    read -r -p "Uninstall? [y/N] " ans
+    case "$ans" in y|Y|yes|YES) ;; *) log "Cancelled"; exit 0 ;; esac
 fi
 
 # ---------------------------------------------------------------------------
-# 卸载
+# Uninstall
 # ---------------------------------------------------------------------------
-log "停止并删除 worker"
+log "Stopping and removing the worker"
 for u in $UNITS; do
     systemctl disable --now "$u" > /dev/null 2>&1 || true
     rm -f "/etc/systemd/system/$u"
@@ -127,36 +127,36 @@ done
 systemctl daemon-reload 2>/dev/null || true
 systemctl reset-failed perf-web-worker.service > /dev/null 2>&1 || true
 
-log "删除网页和 lighttpd 配置"
+log "Removing the web pages and lighttpd configuration"
 if command -v lighty-disable-mod > /dev/null 2>&1; then
     lighty-disable-mod perf-web > /dev/null 2>&1 || true
 fi
 rm -f /etc/lighttpd/conf-enabled/20-perf-web.conf "$LIGHTTPD_CONF"
 rm -rf "$WEB_DEST" "$LIB_DIR" "$ETC_DIR"
 if systemctl is-active --quiet lighttpd 2>/dev/null; then
-    systemctl restart lighttpd || warn "lighttpd 重启失败（journalctl -u lighttpd）"
+    systemctl restart lighttpd || warn "lighttpd restart failed (journalctl -u lighttpd)"
 fi
 
-log "删除 $PREFIX"
+log "Deleting $PREFIX"
 [ -n "$PERF_LINK" ] && rm -f "$PERF_LINK"
 rm -rf "$PREFIX"
 
 if [ "$PURGE" -eq 1 ]; then
-    log "删除任务数据 $DATA_DIR"
+    log "Deleting job data $DATA_DIR"
     rm -rf "$DATA_DIR"
 fi
 for tc in "${tc_dirs[@]}"; do
-    log "删除交叉编译工具链 $tc"
+    log "Deleting cross toolchain $tc"
     rm -rf "$tc"
 done
 
 echo
-log "卸载完成"
-[ "$PURGE" -eq 0 ] && [ -d "$DATA_DIR" ] && log "任务数据保留在 $DATA_DIR（不需要时：sudo rm -rf $DATA_DIR）"
+log "Uninstall complete"
+[ "$PURGE" -eq 0 ] && [ -d "$DATA_DIR" ] && log "Job data kept in $DATA_DIR (when no longer needed: sudo rm -rf $DATA_DIR)"
 if [ "$DEL_TOOLCHAIN" -eq 0 ]; then
     for tc in $TOOLCHAINS; do
-        [ -d "/opt/$tc" ] && log "交叉编译工具链保留在 /opt/$tc（不需要时：sudo rm -rf /opt/$tc）"
+        [ -d "/opt/$tc" ] && log "Cross toolchain kept in /opt/$tc (when no longer needed: sudo rm -rf /opt/$tc)"
     done
 fi
-command -v perf > /dev/null 2>&1 || log "系统中已没有 perf 命令（之前用的是安装包中的 perf）"
+command -v perf > /dev/null 2>&1 || log "The system no longer has a perf command (the perf from the bundle was used before)"
 exit 0

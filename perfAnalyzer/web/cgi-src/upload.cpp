@@ -1,11 +1,11 @@
-// upload.cpp - 接收上传的 perf 数据压缩包（upload.cgi）
+// upload.cpp - receive uploaded perf data archives (upload.cgi)
 //
-// POST /perf/cgi-bin/upload.cgi?name=<原文件名>&platform=auto|ss|e3&variant=short|full
-// 请求体就是 .tar.gz 文件本身（application/octet-stream），不使用 multipart。
+// POST /perf/cgi-bin/upload.cgi?name=<file name>&platform=auto|ss|e3&variant=short|full
+// The request body is the .tar.gz file itself (application/octet-stream), no multipart.
 //
-// 先写到 <数据目录>/tmp/<id>/upload.tar.gz 和 meta.json，完整收到后把整个目录改名为
-// <数据目录>/incoming/<id>。systemd 的 perf-web-worker.path 监视 incoming/，由以 hejr
-// 身份运行的 worker 解压并生成火焰图和报告（CGI 以 www-data 运行，访问不了 /home/hejr）。
+// First written to <data dir>/tmp/<id>/upload.tar.gz and meta.json; once fully received the whole directory is renamed to
+// <data dir>/incoming/<id>. systemd's perf-web-worker.path watches incoming/, and the worker running as hejr
+// extracts it and generates the flame graphs and reports (the CGI runs as www-data and cannot access /home/hejr).
 
 #include "cgi_common.h"
 #include "perfweb.h"
@@ -21,39 +21,39 @@
 static void handle()
 {
     if (getenvStr("REQUEST_METHOD") != "POST")
-        throw RequestError("只支持 POST");
+        throw RequestError("Only POST is supported");
 
     Params q = Params::fromQuery(getenvStr("QUERY_STRING"));
     std::string name = cleanName(q.get("name"), "upload.tar.gz");
     std::string platform = q.get("platform", "auto");
     std::string variant = q.get("variant", "short");
     if (platform != "auto" && platform != "ss" && platform != "e3")
-        throw RequestError("平台只能是 auto、ss 或 e3");
+        throw RequestError("Platform must be auto, ss or e3");
     if (variant != "short" && variant != "full")
-        throw RequestError("E3 固件版本只能是 short 或 full");
+        throw RequestError("E3 firmware variant must be short or full");
 
     long long length = contentLength();
     if (length > static_cast<long long>(MAX_UPLOAD_MB) * 1024 * 1024) {
         respondError("413 Payload Too Large",
-                     "文件超过 " + std::to_string(MAX_UPLOAD_MB) + " MB 上限");
+                     "File exceeds the " + std::to_string(MAX_UPLOAD_MB) + " MB limit");
         return;
     }
 
-    // 组（www-data）可写：worker 以 hejr 身份、附加 www-data 组运行，需要移动和改写这些文件
+    // Group (www-data) writable: the worker runs as hejr with the extra www-data group and needs to move and rewrite these files
     umask(002);
     std::string base = dataDir();
     std::string id = newJobId();
     std::string tmpDir = base + "/tmp/" + id;
-    // mode 不带 setgid 位：数据目录本身是 2775(setgid)，子目录由内核自动继承 setgid 位和
-    // www-data 组，结果仍是 2775。lighttpd 的 systemd 服务带 RestrictSUIDSGID=yes，会用
-    // seccomp 拒绝 mode 里显式带 suid/sgid 位的 mkdir(返回 EPERM)，所以这里传 0775 而非 02775。
+    // mode without the setgid bit: the data directory itself is 2775 (setgid), the kernel makes subdirectories inherit the setgid bit and the
+    // www-data group, so the result is still 2775. The lighttpd systemd service has RestrictSUIDSGID=yes and uses
+    // seccomp to reject a mkdir whose mode explicitly has the suid/sgid bit (returns EPERM), so pass 0775 here instead of 02775.
     if (mkdir(tmpDir.c_str(), 0775) != 0)
-        throw std::runtime_error("无法创建 " + tmpDir + "，请检查 install.sh 是否已创建数据目录");
+        throw std::runtime_error("Cannot create " + tmpDir + ", please check that install.sh created the data directory");
 
     long long got = 0;
     try {
         got = receiveGzipBody(tmpDir + "/upload.tar.gz", length,
-                              "不是 gzip 压缩文件，请上传 .tar.gz（如 perf_capture.sh -z 或 PerfMonitor 生成的压缩包）");
+                              "Not a gzip file, please upload a .tar.gz (such as the archive made by perf_capture.sh -z or PerfMonitor)");
     } catch (...) {
         removeTree(tmpDir);
         throw;
@@ -69,14 +69,14 @@ static void handle()
         .add("client", getenvStr("REMOTE_ADDR"));
     if (!writeFile(tmpDir + "/meta.json", meta.str())) {
         removeTree(tmpDir);
-        throw std::runtime_error("无法写入任务信息");
+        throw std::runtime_error("Cannot write the job info");
     }
 
-    // 目录整体改名，worker 只会看到完整的任务
+    // Rename the directory as a whole, so the worker only sees complete jobs
     std::string target = base + "/incoming/" + id;
     if (rename(tmpDir.c_str(), target.c_str()) != 0) {
         removeTree(tmpDir);
-        throw std::runtime_error("无法提交任务到 " + target);
+        throw std::runtime_error("Cannot submit the job to " + target);
     }
 
     respond("200 OK", JsonObject().add("ok", true).add("id", id).add("size", got));

@@ -1,8 +1,8 @@
-// addr_resolver.h - 把 --addr-list 导出的地址清单换算成函数名（主机上使用）
+// addr_resolver.h - convert the address list exported by --addr-list to function names (used on the host)
 #pragma once
 
 #include "options.h"
 
-// 读取 opt.resolveAddrs 指定的地址清单，用 opt.symfs 下的未 strip 文件查函数名，
-// 输出按地址和按函数汇总的两张表。返回进程退出码。
+// Reads the address list given by opt.resolveAddrs, looks up function names in the unstripped files under opt.symfs,
+// and prints two tables: by address and by function. Returns the process exit code.
 int resolveAddrList(const Options& opt);

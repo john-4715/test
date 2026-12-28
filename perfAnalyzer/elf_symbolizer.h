@@ -1,12 +1,12 @@
-// elf_symbolizer.h - 读取 ELF 符号表，把运行时地址解析成函数名
+// elf_symbolizer.h - read ELF symbol tables and resolve runtime addresses to function names
 //
-// 用途：板子上的 perf 不带 libelf，perf script 只能输出 "地址 [unknown] (库路径)"。
-// 本模块根据进程的内存映射（PERF_RECORD_MMAP/MMAP2 事件或 /proc/PID/maps），
-// 把运行时地址换算成 ELF 文件中的链接地址，再查 .symtab（没有则用 .dynsym）得到函数名。
+// Purpose: perf on the board has no libelf, perf script can only print "address [unknown] (library path)".
+// This module uses the memory maps of the process (PERF_RECORD_MMAP/MMAP2 events or /proc/PID/maps)
+// to convert a runtime address to the link address in the ELF file, then looks it up in .symtab (or .dynsym when missing) to get the function name.
 //
-// 换算过程：
-//   文件偏移 = 运行时地址 - 映射起始地址 + 映射的文件偏移(pgoff)
-//   链接地址 = 文件偏移 - PT_LOAD 段的 p_offset + 该段的 p_vaddr
+// Conversion:
+//   file offset  = runtime address - mapping start address + file offset of the mapping (pgoff)
+//   link address = file offset - p_offset of the PT_LOAD segment + p_vaddr of that segment
 #pragma once
 
 #include <cstdint>
@@ -17,37 +17,37 @@
 
 struct ElfSymbol
 {
-	uint64_t addr = 0; // 链接地址（ARM Thumb 函数已清除最低位）
+	uint64_t addr = 0; // Link address (lowest bit cleared for ARM Thumb functions)
 	uint64_t size = 0;
-	std::string name; // 已 demangle 的函数名
-	uint8_t bind = 1; // 0 = LOCAL，1 = GLOBAL，2 = WEAK（同一地址有多个名字时用来选择）
+	std::string name; // Demangled function name
+	uint8_t bind = 1; // 0 = LOCAL, 1 = GLOBAL, 2 = WEAK (used to choose when one address has several names)
 };
 
-// 一个 ELF 文件的符号表和加载段信息
+// Symbol table and load segments of one ELF file
 class ElfFile
 {
   public:
-	// 读取文件，支持 32/64 位小端 ELF；失败返回 false。
-	// withData 为 true 时额外读入数据符号（STT_OBJECT，.data/.bss 全局变量），
-	// 用于把锁地址解析成全局变量名；默认关闭，不影响函数符号解析的开销
+	// Read the file, supports 32/64-bit little-endian ELF; returns false on failure.
+	// When withData is true, data symbols (STT_OBJECT, .data/.bss global variables) are read as well,
+	// used to resolve lock addresses to global variable names; off by default, so it adds no cost to function symbol resolution
 	bool load(const std::string& path, bool withData = false);
 
-	// 读取符号表文件 <文件>.sym（G4 编译时 export_syms.sh 导出：PT_LOAD 段、函数符号，
-	// 以及 "data" 行的数据符号，用于锁名解析）；失败返回 false
+	// Read the symbol table file <file>.sym (exported by export_syms.sh during the G4 build: PT_LOAD segments, function symbols,
+	// and data symbols in "data" lines, used for lock names); returns false on failure
 	bool loadSym(const std::string& path);
 
-	// 文件偏移 -> 链接地址
+	// File offset -> link address
 	bool offsetToVaddr(uint64_t off, uint64_t& vaddr) const;
 
-	// 按链接地址查找函数，找不到返回 nullptr
+	// Find a function by link address, returns nullptr when not found
 	const ElfSymbol* lookup(uint64_t vaddr) const;
 
-	// 按链接地址查找数据符号（全局/静态变量，需 load(path, true)），找不到返回 nullptr
+	// Find a data symbol (global/static variable, needs load(path, true)) by link address, returns nullptr when not found
 	const ElfSymbol* lookupData(uint64_t vaddr) const;
 
-	bool isExecutable() const { return type_ == 2; } // ET_EXEC：非 PIE 程序，运行地址即链接地址
-	bool fromSymtab() const { return fromSymtab_; }	 // false 表示只有动态符号表（被 strip 过）
-	bool fromSymFile() const { return fromSymFile_; } // 来自 .sym 符号表文件
+	bool isExecutable() const { return type_ == 2; } // ET_EXEC: non-PIE program, runtime address is the link address
+	bool fromSymtab() const { return fromSymtab_; }	 // false means only the dynamic symbol table exists (stripped)
+	bool fromSymFile() const { return fromSymFile_; } // From a .sym symbol table file
 	size_t symbolCount() const { return syms_.size(); }
 
   private:
@@ -56,8 +56,8 @@ class ElfFile
 		uint64_t offset, filesz, vaddr;
 	};
 	std::vector<Segment> loads_;
-	std::vector<ElfSymbol> syms_; // 函数符号，按地址排序
-	std::vector<ElfSymbol> data_; // 数据符号（全局/静态变量），按地址排序
+	std::vector<ElfSymbol> syms_; // Function symbols, sorted by address
+	std::vector<ElfSymbol> data_; // Data symbols (global/static variables), sorted by address
 	uint16_t type_ = 0;
 	bool fromSymtab_ = false;
 	bool fromSymFile_ = false;
@@ -66,7 +66,7 @@ class ElfFile
 	void sortData();
 };
 
-// 一条可执行内存映射
+// One executable memory mapping
 struct Mapping
 {
 	uint64_t start = 0, end = 0, pgoff = 0;
@@ -74,41 +74,41 @@ struct Mapping
 	std::string path;
 };
 
-// 地址解析器：维护内存映射和 ELF 文件缓存
+// Address resolver: keeps the memory maps and a cache of ELF files
 class Symbolizer
 {
   public:
-	// root：文件路径前缀，类似 perf 的 --symfs；在板子上直接解析时为空
+	// root: file path prefix, like perf's --symfs; empty when resolving directly on the board
 	explicit Symbolizer(std::string root = "") : root_(std::move(root)) {}
 
-	// 解析 perf script 中的 PERF_RECORD_MMAP / MMAP2 行，是映射行返回 true
+	// Parse PERF_RECORD_MMAP / MMAP2 lines of perf script, returns true for a mapping line
 	bool parseMmapLine(const std::string& line);
 
-	// 读取 /proc/PID/maps 格式的文件
+	// Read a file in /proc/PID/maps format
 	bool loadMapsFile(const std::string& file, int pid = -1);
 
-	// 加入一行 /proc/PID/maps 格式的映射（只保留可执行映射），是可执行映射返回 true
+	// Add one mapping in /proc/PID/maps format (only executable mappings are kept), returns true for an executable mapping
 	bool addMapsLine(const std::string& line, int pid = -1);
 
-	// 地址所在的文件（任一已知的文件映射包含它），找不到返回空串。用于 perf script 中库为 [unknown] 的帧：
-	// perf record 读取目标进程 maps 超时（--proc-map-timeout）时没有库的映射记录，用 --maps 的映射补上
+	// File containing the address (any known file mapping contains it), returns an empty string when not found. Used for frames whose library is [unknown] in perf script:
+	// when perf record times out reading the target process maps (--proc-map-timeout) there are no mapping records for the library, --maps fills them in
 	std::string fileAt(uint64_t ip) const;
 
-	// 解析地址：dso 为 perf script 中括号里的库路径，pid 未知时传 -1
+	// Resolve an address: dso is the library path in parentheses in perf script, pass -1 when pid is unknown
 	bool resolve(uint64_t ip, const std::string& dso, int pid, std::string& name);
 
-	// 只做地址换算：运行时地址 -> 文件内链接地址（不需要符号表）
+	// Address conversion only: runtime address -> link address in the file (no symbol table needed)
 	bool toVaddr(uint64_t ip, const std::string& dso, int pid, uint64_t& vaddr);
 
-	// 在指定文件中按链接地址查函数名，offset 为相对函数起始的偏移
+	// Look up the function name by link address in the given file, offset is the offset from the function start
 	bool lookupFile(const std::string& path, uint64_t vaddr, std::string& name, uint64_t& offset);
 
-	// 读 ELF 时是否一并读入数据符号（见 ElfFile::load 的 withData）
+	// Whether data symbols are read as well when reading an ELF (see withData of ElfFile::load)
 	void setLoadData(bool b) { loadData_ = b; }
 
-	// 把锁等数据地址解析成全局/静态变量名。runtimeAddr 为进程内运行时地址，
-	// loadBase 为该文件在 maps 中的最低映射起始（ET_DYN 的加载基址；ET_EXEC 忽略）。
-	// 返回 1 = 解析到变量，0 = 文件内无覆盖该地址的数据符号，-1 = 文件打不开
+	// Resolve data addresses such as locks to global/static variable names. runtimeAddr is the runtime address in the process,
+	// loadBase is the lowest mapping start of the file in maps (load base of ET_DYN; ignored for ET_EXEC).
+	// Returns 1 = variable resolved, 0 = no data symbol in the file covers the address, -1 = the file cannot be opened
 	int resolveData(const std::string& path, uint64_t runtimeAddr, uint64_t loadBase, std::string& name,
 					uint64_t& offset);
 
@@ -116,16 +116,16 @@ class Symbolizer
 	size_t resolvedFrames() const { return resolved_; }
 	size_t failedFrames() const { return failed_; }
 
-	// 解析过、但只有动态符号表或打不开的文件（用于报告提示）
+	// Files that were resolved but have only the dynamic symbol table, or could not be opened (for report hints)
 	std::vector<std::string> filesOnlyDynsym() const;
 	std::vector<std::string> filesUnreadable() const;
 
   private:
 	std::string root_;
-	std::unordered_map<std::string, std::vector<Mapping>> maps_;	  // 按库路径索引
-	std::unordered_map<std::string, std::unique_ptr<ElfFile>> cache_; // nullptr 表示读取失败
+	std::unordered_map<std::string, std::vector<Mapping>> maps_;	  // Indexed by library path
+	std::unordered_map<std::string, std::unique_ptr<ElfFile>> cache_; // nullptr means reading failed
 	size_t mappingCount_ = 0, resolved_ = 0, failed_ = 0;
-	bool loadData_ = false; // getElf 读 ELF 时是否一并读入数据符号
+	bool loadData_ = false; // Whether getElf also reads data symbols when reading an ELF
 
 	void addMapping(const Mapping& m);
 	ElfFile* getElf(const std::string& path);

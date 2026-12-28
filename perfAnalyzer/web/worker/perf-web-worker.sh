@@ -1,30 +1,30 @@
 #!/bin/bash
-# perf-web-worker.sh - 处理网页上传的 perf 数据压缩包：校验、解压、生成火焰图和报告
+# perf-web-worker.sh - process perf data archives uploaded from the web page: check, extract, generate flame graphs and reports
 #
-# 由 systemd 的 perf-web-worker.path 在 <数据目录>/incoming/ 有新任务时启动
-# （perf-web-worker.service：User=hejr，附加 www-data 组，UMask=0002），处理完所有排队任务后退出。
-# 以 hejr 身份运行，才能访问 /home/hejr 下的 perfAnalyzer 和 FlameGraph。
+# Started by systemd's perf-web-worker.path when <data dir>/incoming/ has a new job
+# (perf-web-worker.service: User=hejr, extra www-data group, UMask=0002); exits after processing all queued jobs.
+# Runs as hejr so it can access perfAnalyzer and FlameGraph under /home/hejr.
 #
-# 支持的压缩包：
-#   perf_capture.sh -z 生成的 <进程名>_<时间>.tar.gz          目录内有 perf.data、kallsyms、info.txt
-#   PerfMonitor / perf_bottleneck.sh 结果目录打包的 .tar.gz   目录内有 raw/params、cpu/perf.data、bottleneck_report.md
-#                                                            （没有时用 pm_report 在主机上补生成），
-#                                                            PerfMonitor 还有 raw/ExceptLog.txt（控制器的异常日志）
-#   只有 ExceptLog.txt 的 .tar.gz                            只生成异常报告
+# Supported archives:
+#   <process>_<time>.tar.gz made by perf_capture.sh -z          directory contains perf.data, kallsyms, info.txt
+#   .tar.gz of a PerfMonitor / perf_bottleneck.sh result dir  directory contains raw/params, cpu/perf.data, bottleneck_report.md
+#                                                            (if missing, generated on the host with pm_report);
+#                                                            PerfMonitor also has raw/ExceptLog.txt (the controller's exception log)
+#   .tar.gz with only ExceptLog.txt                           only the exception report is generated
 #
-# 每个任务的结果：<数据目录>/jobs/<id>/
-#   meta.json     上传信息（upload.cgi 写入）
-#   status.json   处理状态：queued / running / done / failed，网页轮询显示
-#   out/          网页展示的文件：flame.svg、flame_mem.svg（内存缺页）、flame_offcpu.svg（off-CPU 时间）、offcpu_report.md（等待报告）、
-#                 perf_report.md、bottleneck_report.md、except_report.md（异常报告）、info.txt、
-#                 gen_flame.log、gen_flame_mem.log、gen_flame_offcpu.log、worker.log
+# Results of each job: <data dir>/jobs/<id>/
+#   meta.json     upload info (written by upload.cgi)
+#   status.json   processing state: queued / running / done / failed, polled and shown by the web page
+#   out/          files shown in the web page: flame.svg, flame_mem.svg (memory page faults), flame_offcpu.svg (off-CPU time), offcpu_report.md (wait report),
+#                 perf_report.md, bottleneck_report.md, except_report.md (exception report), info.txt,
+#                 gen_flame.log, gen_flame_mem.log, gen_flame_offcpu.log, worker.log
 #
-# 符号表（网页上“添加/替换/删除”G4 编译生成的 <rootfs>.syms.tar.gz，symfs.cgi 放入 incoming/symfs-<id>-add|del）：
-#   解压到 SYMFS_DIR（默认 <数据目录>/symfs/rootfs_syms），状态写在 <数据目录>/symfs/status.json。
-#   生成火焰图时用它解析用户态函数名（gen_flame.sh -s）；没有上传时只有内核函数名。
-#   只接受符号表包（export_syms.sh 生成，根目录有 .perf-syms），不再接受未 strip 的 rootfs 目录。
+# Symbol table ("Add/Replace/Delete" in the web page for the <rootfs>.syms.tar.gz built by G4; symfs.cgi puts it in incoming/symfs-<id>-add|del):
+#   extracted to SYMFS_DIR (default <data dir>/symfs/rootfs_syms), state written to <data dir>/symfs/status.json.
+#   Used to resolve user-space function names when generating flame graphs (gen_flame.sh -s); without an upload only kernel function names are shown.
+#   Only symbol table packages are accepted (made by export_syms.sh, .perf-syms in the root); unstripped rootfs directories are no longer accepted.
 #
-# 手动运行：PERF_WEB_CONF=/etc/perf-web/perf-web.conf ./perf-web-worker.sh
+# Manual run: PERF_WEB_CONF=/etc/perf-web/perf-web.conf ./perf-web-worker.sh
 
 set -u
 umask 002
@@ -37,30 +37,30 @@ DATA_DIR=${PERF_WEB_DATA:-${DATA_DIR:-/var/lib/perf-web}}
 ANALYZER_DIR=${ANALYZER_DIR:-/home/hejr/test/perfAnalyzer}
 GEN_FLAME=${GEN_FLAME:-$ANALYZER_DIR/script/gen_flame.sh}
 BOTTLENECK=${BOTTLENECK:-$ANALYZER_DIR/script/perf_bottleneck.sh}
-ANALYZER_BIN=${ANALYZER_BIN:-$ANALYZER_DIR/build/perf_analyzer}  # 用于解析瓶颈报告中的地址
-# PerfMonitor 报告生成器的主机版本（make pm_report，源码是 G4 工程的 PerfMonitorProcess）：
-# 包内没有 bottleneck_report.md 时（设备上生成报告被超时中断等）用它补生成
+ANALYZER_BIN=${ANALYZER_BIN:-$ANALYZER_DIR/build/perf_analyzer}  # used to resolve the addresses in the bottleneck report
+# Host build of the PerfMonitor report generator (make pm_report, source is PerfMonitorProcess in the G4 project):
+# used to generate the report when the package has no bottleneck_report.md (e.g. report generation on the device was cut off by a timeout)
 PM_SRC=${PM_SRC:-/home/hejr/workspace/facsplat_sw/G4_small/source/PerfMonitorProcess}
 PM_REPORT_BIN=${PM_REPORT_BIN:-$ANALYZER_DIR/build/pm_report}
 FLAMEGRAPH=${FLAMEGRAPH:-/home/hejr/FlameGraph}
-MAX_JOBS=${MAX_JOBS:-50}               # 最多保留的任务数，超过时删除最旧的
-MAX_EXTRACT_MB=${MAX_EXTRACT_MB:-4096} # 解压后的总大小上限
-JOB_TIMEOUT=${JOB_TIMEOUT:-1800}       # 生成火焰图的最长时间（秒）
-KEEP_INTERMEDIATE=${KEEP_INTERMEDIATE:-0}  # 1 = 保留解压出的数据和 perf script 中间文件
-SYMFS_DIR=${SYMFS_DIR:-$DATA_DIR/symfs/rootfs_syms}  # 网页上传的符号表
-MAX_SYMFS_EXTRACT_MB=${MAX_SYMFS_EXTRACT_MB:-1024}   # 符号表包解压后的总大小上限（通常 20 MB 左右）
+MAX_JOBS=${MAX_JOBS:-50}               # maximum number of jobs kept; the oldest are deleted when exceeded
+MAX_EXTRACT_MB=${MAX_EXTRACT_MB:-4096} # maximum total size after extraction
+JOB_TIMEOUT=${JOB_TIMEOUT:-1800}       # maximum time to generate the flame graphs (s)
+KEEP_INTERMEDIATE=${KEEP_INTERMEDIATE:-0}  # 1 = keep the extracted data and the perf script intermediate files
+SYMFS_DIR=${SYMFS_DIR:-$DATA_DIR/symfs/rootfs_syms}  # symbol table uploaded from the web page
+MAX_SYMFS_EXTRACT_MB=${MAX_SYMFS_EXTRACT_MB:-1024}   # maximum total size of the extracted symbol table package (usually about 20 MB)
 
 INCOMING="$DATA_DIR/incoming"
 JOBS="$DATA_DIR/jobs"
-SYMFS_STATE="$DATA_DIR/symfs"          # status.json：符号表状态，网页显示
-NO_SYMS="$SYMFS_STATE/.none"           # 没有上传符号表时传给 gen_flame.sh 的空目录（只解析内核函数名）
+SYMFS_STATE="$DATA_DIR/symfs"          # status.json: symbol table state, shown in the web page
+NO_SYMS="$SYMFS_STATE/.none"           # empty directory passed to gen_flame.sh when no symbol table is uploaded (only kernel function names are resolved)
 
 now() { date '+%Y-%m-%d %H:%M:%S'; }
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 
-# 更新 JSON 文件：json_update <文件> merge|reset key=value ...（原子替换，网页随时可读）
-#   merge 在原有内容上修改，reset 丢弃原有内容
+# Update a JSON file: json_update <file> merge|reset key=value ... (atomic replace, the web page can read it at any time)
+#   merge modifies the existing content, reset discards it
 json_update() {
     python3 - "$@" << 'PY'
 import json, os, sys, time
@@ -83,36 +83,36 @@ os.replace(tmp, p)
 PY
 }
 
-# 更新任务的 status.json：write_status <任务目录> key=value ...
+# Update the job's status.json: write_status <job dir> key=value ...
 write_status() {
     local d=$1
     shift
     json_update "$d/status.json" merge "$@"
 }
 
-# 读取 JSON 文件中的字段
+# Read a field from a JSON file
 json_get() {
     python3 -c 'import json,sys
 try: print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))
 except Exception: print("")' "$1" "$2"
 }
 
-# 检查压缩包：check_archive <压缩包> <解压后上限 MB> <允许的类型>
-#   不允许绝对路径和 ..，只允许指定类型的条目（tar -tv 首字母：- 文件 d 目录 l 符号链接 h 硬链接；
-#   D 表示允许设备文件等特殊文件，解压时跳过），解压后总大小有上限。数据包只允许 "-d"
+# Check an archive: check_archive <archive> <max MB after extraction> <allowed types>
+#   No absolute paths or .., only entries of the given types (first letter of tar -tv: - file, d directory, l symlink, h hard link;
+#   D allows device files and other special files, which are skipped on extraction); the total extracted size is limited. Data packages allow only "-d"
 check_archive() {
     local archive=$1 max_mb=$2 types=$3 listing errf rc=0
     errf=$(mktemp)
-    # LC_ALL=C：用英文提示，便于识别 tar 的警告
+    # LC_ALL=C: English messages, so tar warnings can be recognized
     listing=$(LC_ALL=C tar -tvzf "$archive" 2> "$errf") || rc=$?
     if [ "$rc" -ne 0 ]; then
-        echo "不是有效的 tar.gz 压缩包：$(tail -n 1 "$errf")"
+        echo "Not a valid tar.gz archive: $(tail -n 1 "$errf")"
         rm -f "$errf"
         return 1
     fi
-    # GNU tar 列表时会去掉开头的 / 和 ../ 并给出警告，只看文件名发现不了
+    # When listing, GNU tar strips a leading / and ../ and prints a warning; the file names alone do not show it
     if grep -q 'Removing leading' "$errf"; then
-        echo "压缩包中有不安全的路径（绝对路径或 ../）"
+        echo "The archive contains unsafe paths (absolute paths or ../)"
         rm -f "$errf"
         return 1
     fi
@@ -121,20 +121,20 @@ check_archive() {
         {
             type = substr($1, 1, 1)
             special = (type == "c" || type == "b" || type == "p" || type == "s") && index(types, "D")
-            # GNU tar -tv：权限 属主/组 大小 日期 时间 名称…
+            # GNU tar -tv: permissions owner/group size date time name...
             name = $0
             for (i = 1; i <= 5; i++) sub(/^[^ ]+ +/, "", name)
-            # 链接的目标不算在名称里（rootfs 中 ../../bin/busybox 这类相对链接是正常的）
+            # The link target is not part of the name (relative links such as ../../bin/busybox are normal in a rootfs)
             if (type == "l") sub(/ -> .*$/, "", name)
             if (type == "h") sub(/ link to .*$/, "", name)
-            if (!index(types, type) && !special) { print "压缩包中有不支持的文件类型（链接或设备文件）：" name; bad = 1; exit }
-            if (name ~ /^\// || name ~ /(^|\/)\.\.(\/|$)/) { print "压缩包中有不安全的路径：" name; bad = 1; exit }
+            if (!index(types, type) && !special) { print "The archive contains an unsupported file type (link or device file): " name; bad = 1; exit }
+            if (name ~ /^\// || name ~ /(^|\/)\.\.(\/|$)/) { print "The archive contains an unsafe path: " name; bad = 1; exit }
             total += $3
         }
         END {
             if (bad) exit 1
-            if (NR == 0) { print "压缩包是空的"; exit 1 }
-            if (total > max * 1024 * 1024) { printf "解压后约 %d MB，超过上限 %d MB\n", total / 1048576, max; exit 1 }
+            if (NR == 0) { print "The archive is empty"; exit 1 }
+            if (total > max * 1024 * 1024) { printf "About %d MB after extraction, exceeds the limit of %d MB\n", total / 1048576, max; exit 1 }
         }'
 }
 
@@ -142,30 +142,30 @@ process_job() {
     local id=$1
     local job="$JOBS/$id"
 
-    # 从 incoming 移到 jobs（目录改名，同一文件系统）
-    mv "$INCOMING/$id" "$job" 2>/dev/null || { log "无法接手任务 $id（可能已被删除）"; return; }
+    # Move from incoming to jobs (directory rename, same file system)
+    mv "$INCOMING/$id" "$job" 2>/dev/null || { log "Cannot take over job $id (it may have been deleted)"; return; }
     mkdir -p "$job/out"
     local wlog="$job/out/worker.log"
-    log "开始处理 $id（$(json_get "$job/meta.json" name)）" | tee -a "$wlog"
+    log "Start processing $id ($(json_get "$job/meta.json" name))" | tee -a "$wlog"
 
-    write_status "$job" state=running step="校验压缩包" error= type= warnings= notes= finished= started="$(now)"
+    write_status "$job" state=running step="Checking the archive" error= type= warnings= notes= finished= started="$(now)"
 
     local err
     if ! err=$(check_archive "$job/upload.tar.gz" "$MAX_EXTRACT_MB" "-d"); then
-        log "失败：$err" >> "$wlog"
-        write_status "$job" state=failed step="校验压缩包" error="$err" finished="$(date '+%Y-%m-%d %H:%M:%S')"
+        log "Failed: $err" >> "$wlog"
+        write_status "$job" state=failed step="Checking the archive" error="$err" finished="$(date '+%Y-%m-%d %H:%M:%S')"
         return
     fi
 
-    write_status "$job" step="解压"
+    write_status "$job" step="Extracting"
     mkdir -p "$job/data"
     if ! tar -xzf "$job/upload.tar.gz" -C "$job/data" --no-same-owner >> "$wlog" 2>&1; then
-        write_status "$job" state=failed error="解压失败，详见处理日志" finished="$(date '+%Y-%m-%d %H:%M:%S')"
+        write_status "$job" state=failed error="Extraction failed, see the Processing Log" finished="$(date '+%Y-%m-%d %H:%M:%S')"
         return
     fi
     chmod -R u+rwX,g+rwX,o+rX "$job/data"
 
-    # 识别压缩包类型
+    # Detect the archive type
     local root="" type="" perfdir=""
     local params
     params=$(find "$job/data" -maxdepth 4 -type f -path '*/raw/params' | sort | head -n 1)
@@ -182,7 +182,7 @@ process_job() {
             perfdir=$root
         fi
     fi
-    # 控制器的异常日志：PerfMonitor 结果目录的 raw/ExceptLog.txt，或只打包了 ExceptLog.txt 的压缩包
+    # The controller's exception log: raw/ExceptLog.txt of a PerfMonitor result directory, or an archive with only ExceptLog.txt
     local exceptlog=""
     if [ -n "$root" ] && [ -f "$root/raw/ExceptLog.txt" ]; then
         exceptlog="$root/raw/ExceptLog.txt"
@@ -194,14 +194,14 @@ process_job() {
         fi
     fi
     if [ -z "$type" ]; then
-        write_status "$job" state=failed step="识别数据" \
-            error="压缩包中没有 perf.data，也不是 perf_bottleneck.sh 的结果目录或异常日志 ExceptLog.txt" finished="$(date '+%Y-%m-%d %H:%M:%S')"
+        write_status "$job" state=failed step="Detecting the data" \
+            error="The archive has no perf.data, and is neither a perf_bottleneck.sh result directory nor an exception log ExceptLog.txt" finished="$(date '+%Y-%m-%d %H:%M:%S')"
         return
     fi
-    log "类型 $type，数据目录 ${root#"$job/data/"}" >> "$wlog"
+    log "Type $type, data directory ${root#"$job/data/"}" >> "$wlog"
     write_status "$job" type="$type"
 
-    # 采集信息
+    # Capture info
     local outputs="" warnings="" notes=""
     if [ -f "$root/info.txt" ]; then
         cp "$root/info.txt" "$job/out/info.txt" && outputs="info.txt"
@@ -209,33 +209,33 @@ process_job() {
         cp "$perfdir/info.txt" "$job/out/info.txt" && outputs="info.txt"
     fi
 
-    # 瓶颈报告：优先用压缩包里的。没有时（设备上生成报告被超时中断、采集被打断后补打包，
-    # 或旧版只有 report.txt）在主机上补生成：先用 PerfMonitor 报告代码的主机版本（pm_report，
-    # 与固件中的报告一致，主机上不到 1 秒），不可用时用 perf_bottleneck.sh -R
+    # Bottleneck report: prefer the one in the archive. If missing (report generation on the device was cut off by a timeout, the capture was interrupted and packed afterwards,
+    # or an old version with only report.txt), generate it on the host: first with the host build of the PerfMonitor report code (pm_report,
+    # same report as in the firmware, under 1 s on the host); if not available, with perf_bottleneck.sh -R
     if [ "$type" = bottleneck ] && [ ! -f "$root/bottleneck_report.md" ]; then
-        write_status "$job" step="生成瓶颈报告（包内没有，在主机上补生成）"
+        write_status "$job" step="Generating the bottleneck report (not in the package, generating it on the host)"
         local made=""
         if make -s -C "$ANALYZER_DIR" pm_report PM_SRC="$PM_SRC" >> "$wlog" 2>&1 && [ -x "$PM_REPORT_BIN" ]; then
             if timeout 600 "$PM_REPORT_BIN" "$root" >> "$wlog" 2>&1 && [ -s "$root/bottleneck_report.md" ]; then
                 made=pm_report
             else
-                log "pm_report 生成瓶颈报告失败" >> "$wlog"
+                log "pm_report failed to generate the bottleneck report" >> "$wlog"
             fi
         else
-            log "无法编译 pm_report（PM_SRC=$PM_SRC），改用 perf_bottleneck.sh" >> "$wlog"
+            log "Cannot build pm_report (PM_SRC=$PM_SRC), using perf_bottleneck.sh instead" >> "$wlog"
         fi
         if [ -z "$made" ] && [ -x "$BOTTLENECK" ]; then
             "$BOTTLENECK" -R "$root" >> "$wlog" 2>&1 && [ -s "$root/bottleneck_report.md" ] && made=perf_bottleneck.sh
         fi
         if [ -n "$made" ]; then
-            log "瓶颈报告由 $made 在主机上补生成" >> "$wlog"
-            notes=$(printf '%s%s%s' "$notes" "${notes:+$'\n'}" "压缩包中没有瓶颈报告（设备上生成报告时被中断），已在主机上用采集数据补生成")
+            log "Bottleneck report generated on the host by $made" >> "$wlog"
+            notes=$(printf '%s%s%s' "$notes" "${notes:+$'\n'}" "The archive had no bottleneck report (report generation on the device was interrupted); it was generated on the host from the captured data")
         fi
     fi
 
-    # 火焰图和热点报告：gen_flame.sh（perf script → perf_analyzer → flamegraph.pl）
+    # Flame graph and hotspot report: gen_flame.sh (perf script → perf_analyzer → flamegraph.pl)
     if [ -n "$perfdir" ]; then
-        write_status "$job" step="生成火焰图和热点报告（perf script 解析符号，可能需要几分钟）"
+        write_status "$job" step="Generating the flame graph and hotspot report (perf script resolves symbols, may take a few minutes)"
         local opts=() platform variant
         platform=$(json_get "$job/meta.json" platform)
         variant=$(json_get "$job/meta.json" variant)
@@ -247,41 +247,41 @@ process_job() {
         local symfs_name
         if has_syms; then
             symfs_name=$(json_get "$SYMFS_STATE/status.json" name)
-            write_status "$job" symfs="${symfs_name:-符号表}"
-            log "符号表：${symfs_name:-符号表}（$SYMFS_DIR）" >> "$wlog"
+            write_status "$job" symfs="${symfs_name:-symbol table}"
+            log "Symbol table: ${symfs_name:-symbol table} ($SYMFS_DIR)" >> "$wlog"
         else
-            write_status "$job" symfs="未上传"
-            log "符号表：未上传，只解析内核函数名" >> "$wlog"
-            warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "没有上传符号表：火焰图中只有内核函数名，用户态函数名无法解析（在“符号表”中上传 G4 编译生成的 .syms.tar.gz 后重新处理）")
+            write_status "$job" symfs="not uploaded"
+            log "Symbol table: not uploaded, only kernel function names are resolved" >> "$wlog"
+            warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "No symbol table uploaded: the flame graph has only kernel function names, user-space function names cannot be resolved (upload the .syms.tar.gz built by G4 under \"Symbol Table\" and process again)")
         fi
 
         local rc=0
         timeout "$JOB_TIMEOUT" "$GEN_FLAME" "${opts[@]}" "$perfdir" > "$job/out/gen_flame.log" 2>&1 || rc=$?
-        # 去掉颜色控制符等不可见字符（网页直接显示日志）
+        # Remove color codes and other invisible characters (the web page shows the log as is)
         sed -i 's/\x1b\[[0-9;]*m//g' "$job/out/gen_flame.log"
 
         [ -f "$job/gen/flame.svg" ] && [ -s "$job/gen/flame.svg" ] && cp "$job/gen/flame.svg" "$job/out/flame.svg" && outputs="$outputs flame.svg"
         [ -f "$job/gen/report.md" ] && [ -s "$job/gen/report.md" ] && cp "$job/gen/report.md" "$job/out/perf_report.md" && outputs="$outputs perf_report.md"
 
         local w
-        # 没有上传符号表时，gen_flame.sh 关于符号目录的警告已由上面的提示代替
-        w=$(grep -E '警告|错误' "$job/out/gen_flame.log" | sed -E 's/^\[[0-9:]+\] //' |
-            { if has_syms; then cat; else grep -v -e "$NO_SYMS" -e '符号目录中没有'; fi; } | head -n 5)
+        # Without an uploaded symbol table, gen_flame.sh warnings about the symbol directory are replaced by the message above
+        w=$(grep -E 'WARNING|ERROR' "$job/out/gen_flame.log" | sed -E 's/^\[[0-9:]+\] //' |
+            { if has_syms; then cat; else grep -v -e "$NO_SYMS" -e 'is not in the symbol directory'; fi; } | head -n 5)
         [ -n "$w" ] && warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "$w")
         if [ "$rc" -ne 0 ]; then
-            [ "$rc" -eq 124 ] && w="生成火焰图超时（${JOB_TIMEOUT} 秒）" || w="gen_flame.sh 失败（返回 $rc），详见 gen_flame.log"
+            [ "$rc" -eq 124 ] && w="Flame graph generation timed out (${JOB_TIMEOUT} s)" || w="gen_flame.sh failed (returned $rc), see gen_flame.log"
             warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "$w")
         fi
-        if [ "$rc" -eq 0 ] && grep -q 'perf.data 中没有样本' "$job/out/gen_flame.log"; then
-            notes=$(printf '%s%s%s' "$notes" "${notes:+$'\n'}" "没有 CPU 火焰图：perf.data 中没有样本（采集期间进程没有占用 CPU）")
+        if [ "$rc" -eq 0 ] && grep -q 'No samples in perf.data' "$job/out/gen_flame.log"; then
+            notes=$(printf '%s%s%s' "$notes" "${notes:+$'\n'}" "No CPU Flame Graph: no samples in perf.data (the process did not use the CPU during the capture)")
         fi
     elif [ "$type" = bottleneck ]; then
-        warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "压缩包中没有 cpu/perf.data（采集时跳过了 CPU 热点），不生成火焰图")
+        warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "The archive has no cpu/perf.data (CPU hotspots were skipped during the capture), no flame graph generated")
     fi
 
-    # 内存火焰图：perf_bottleneck.sh 的 mem/perf.data（page-faults 事件，每个样本是一页新占用的内存）
+    # Memory flame graph: mem/perf.data of perf_bottleneck.sh (page-faults event, each sample is one newly used memory page)
     if [ "$type" = bottleneck ] && [ -f "$root/mem/perf.data" ]; then
-        write_status "$job" step="生成内存火焰图（缺页调用栈）"
+        write_status "$job" step="Generating the memory flame graph (page fault call stacks)"
         local mopts=() platform variant
         platform=$(json_get "$job/meta.json" platform)
         variant=$(json_get "$job/meta.json" variant)
@@ -294,19 +294,19 @@ process_job() {
         timeout "$JOB_TIMEOUT" "$GEN_FLAME" "${mopts[@]}" "$root/mem" > "$job/out/gen_flame_mem.log" 2>&1 || mrc=$?
         sed -i 's/\x1b\[[0-9;]*m//g' "$job/out/gen_flame_mem.log"
         [ -s "$job/gen_mem/flame.svg" ] && cp "$job/gen_mem/flame.svg" "$job/out/flame_mem.svg" && outputs="$outputs flame_mem.svg"
-        # 版本核对等警告和 CPU 火焰图相同，只报告失败；没有缺页是正常情况，作为说明显示
-        if [ "$mrc" -eq 0 ] && grep -q '采集期间没有缺页' "$job/out/gen_flame_mem.log"; then
-            notes=$(printf '%s%s%s' "$notes" "${notes:+$'\n'}" "没有内存火焰图：采集期间进程没有缺页（没有使用新的内存页），内存没有增长")
+        # Warnings such as the version check are the same as for the CPU flame graph, so only failures are reported; no page faults is normal and shown as a note
+        if [ "$mrc" -eq 0 ] && grep -q 'No page faults during the capture' "$job/out/gen_flame_mem.log"; then
+            notes=$(printf '%s%s%s' "$notes" "${notes:+$'\n'}" "No Memory Flame Graph: the process had no page faults during the capture (used no new memory pages), memory did not grow")
         elif [ "$mrc" -ne 0 ]; then
-            [ "$mrc" -eq 124 ] && w="生成内存火焰图超时（${JOB_TIMEOUT} 秒）" || w="生成内存火焰图失败（返回 $mrc），详见 gen_flame_mem.log"
+            [ "$mrc" -eq 124 ] && w="Memory flame graph generation timed out (${JOB_TIMEOUT} s)" || w="Memory flame graph generation failed (returned $mrc), see gen_flame_mem.log"
             warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "$w")
         fi
     fi
 
-    # off-CPU 火焰图：PerfMonitor 的 offcpu/perf.data（上下文切换的调用栈 + 每次切出/切回的记录），
-    # 每个调用栈按线程这次离开 CPU 的时长计权重；kallsyms 由 gen_flame.sh 取同一结果目录 cpu/ 中的
+    # Off-CPU flame graph: offcpu/perf.data of PerfMonitor (context-switch call stacks + a record for each switch out/in),
+    # each call stack is weighted by how long the thread was off the CPU that time; gen_flame.sh takes kallsyms from cpu/ of the same result directory
     if [ "$type" = bottleneck ] && [ -f "$root/offcpu/perf.data" ]; then
-        write_status "$job" step="生成 off-CPU 火焰图（线程在哪里等、等了多久）"
+        write_status "$job" step="Generating the off-CPU flame graph (where threads wait and for how long)"
         local oopts=() platform variant
         platform=$(json_get "$job/meta.json" platform)
         variant=$(json_get "$job/meta.json" variant)
@@ -319,29 +319,29 @@ process_job() {
         timeout "$JOB_TIMEOUT" "$GEN_FLAME" "${oopts[@]}" "$root/offcpu" > "$job/out/gen_flame_offcpu.log" 2>&1 || orc=$?
         sed -i 's/\x1b\[[0-9;]*m//g' "$job/out/gen_flame_offcpu.log"
         [ -s "$job/gen_offcpu/flame.svg" ] && cp "$job/gen_offcpu/flame.svg" "$job/out/flame_offcpu.svg" && outputs="$outputs flame_offcpu.svg"
-        # off-CPU 分析报告：锁和同步等待（互斥锁/读写锁按调用点、条件变量、信号量），符号来自 symfs
+        # Off-CPU analysis report: lock and synchronization waits (mutexes/rwlocks by call site, condition variables, semaphores), symbols from symfs
         [ -s "$job/gen_offcpu/report.md" ] && cp "$job/gen_offcpu/report.md" "$job/out/offcpu_report.md" && outputs="$outputs offcpu_report.md"
-        # 版本核对等警告和 CPU 火焰图相同，只报告失败
-        if [ "$orc" -eq 0 ] && grep -q '没有上下文切换样本' "$job/out/gen_flame_offcpu.log"; then
-            notes=$(printf '%s%s%s' "$notes" "${notes:+$'\n'}" "没有 off-CPU 火焰图：采集期间没有记录到上下文切换的调用栈")
+        # Warnings such as the version check are the same as for the CPU flame graph, so only failures are reported
+        if [ "$orc" -eq 0 ] && grep -q 'No context-switch samples' "$job/out/gen_flame_offcpu.log"; then
+            notes=$(printf '%s%s%s' "$notes" "${notes:+$'\n'}" "No Off-CPU Flame Graph: no context-switch call stacks were recorded during the capture")
         elif [ "$orc" -ne 0 ]; then
-            [ "$orc" -eq 124 ] && w="生成 off-CPU 火焰图超时（${JOB_TIMEOUT} 秒）" || w="生成 off-CPU 火焰图失败（返回 $orc），详见 gen_flame_offcpu.log"
+            [ "$orc" -eq 124 ] && w="Off-CPU flame graph generation timed out (${JOB_TIMEOUT} s)" || w="Off-CPU flame graph generation failed (returned $orc), see gen_flame_offcpu.log"
             warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "$w")
         fi
     fi
 
-    # 瓶颈报告（等待报告生成之后）：perf_analyzer --resolve-report
-    #   - 上传了符号表时把 lib+0xoffset 地址（CPU 热点、线程为何离开 CPU、缺页位置、争用的锁）换成函数名/变量名；
-    #     没有符号表时传空目录，只整理格式（第 2 节每个原因改成小标题）
-    #   - 已生成等待报告时（--wait-report），第 2 节每个原因的线程/位置明细与之重复，换成一行指向等待报告
-    # 失败时用原始报告
+    # Bottleneck report (after the wait report is generated): perf_analyzer --resolve-report
+    #   - with an uploaded symbol table, replace lib+0xoffset addresses (CPU hotspots, why threads left the CPU, page fault locations, contended locks) with function/variable names;
+    #     without a symbol table pass an empty directory, only the format is tidied (each cause in section 2 becomes a subheading)
+    #   - when the wait report exists (--wait-report), the thread/location details of each cause in section 2 duplicate it and are replaced by one line pointing to the wait report
+    # On failure the original report is used
     if [ "$type" = bottleneck ]; then
         if [ -f "$root/bottleneck_report.md" ]; then
             local ropts=(--symfs "$(job_symfs)")
             [ -f "$root/maps.txt" ] && ropts+=(--maps "$root/maps.txt")
             [ -s "$job/out/offcpu_report.md" ] && ropts+=(--wait-report)
-            # 全量采集时报告里的用户态位置是 "库@0x运行地址"：perf.data 的 MMAP 记录（和 FORK 记录，线程 -> 进程）
-            # 用来换算成 "库+0x偏移"，再解析成函数名
+            # In a system-wide capture the user-space locations in the report are "lib@0xruntime_address": the MMAP records of perf.data (and FORK records, thread -> process)
+            # are used to convert them to "lib+0xoffset", which is then resolved to a function name
             if grep -qx "SYSTEM=1" "$root/raw/params" 2> /dev/null; then
                 local pd
                 for pd in "$root/offcpu/perf.data" "$root/cpu/perf.data" "$root/mem/perf.data"; do
@@ -350,24 +350,24 @@ process_job() {
                 done > "$job/mmap_events.txt"
                 [ -s "$job/mmap_events.txt" ] && ropts+=(--mmap-events "$job/mmap_events.txt")
             fi
-            write_status "$job" step="整理瓶颈报告（解析函数名）"
+            write_status "$job" step="Tidying the bottleneck report (resolving function names)"
             if [ -x "$ANALYZER_BIN" ] && "$ANALYZER_BIN" --resolve-report "$root/bottleneck_report.md" "${ropts[@]}" \
                     > "$job/out/bottleneck_report.md" 2>>"$wlog"; then
-                has_syms && notes=$(printf '%s%s%s' "$notes" "${notes:+$'\n'}" "瓶颈报告已用符号表解析出函数名")
+                has_syms && notes=$(printf '%s%s%s' "$notes" "${notes:+$'\n'}" "Function names in the Bottleneck Report were resolved with the symbol table")
             else
-                log "瓶颈报告解析失败，使用原始报告" >> "$wlog"
+                log "Resolving the bottleneck report failed, using the original report" >> "$wlog"
                 cp "$root/bottleneck_report.md" "$job/out/bottleneck_report.md"
             fi
             outputs="$outputs bottleneck_report.md"
         else
-            warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "没有瓶颈报告（压缩包中没有 bottleneck_report.md，重新生成也失败）")
+            warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "No Bottleneck Report (the archive has no bottleneck_report.md, and generating it again also failed)")
         fi
     fi
 
-    # 异常报告：perf_analyzer --except-log，用符号表把调用栈中 gdb 显示为 ?? 的地址解析成函数名；
-    # 有采集信息时（info.txt 的 Start time 和 duration）标出采集期间发生的异常
+    # Exception report: perf_analyzer --except-log, uses the symbol table to resolve addresses that gdb shows as ?? in the call stacks to function names;
+    # with capture info (Start time and duration in info.txt), exceptions that happened during the capture are marked
     if [ -n "$exceptlog" ]; then
-        write_status "$job" step="生成异常报告"
+        write_status "$job" step="Generating the exception report"
         local eopts=(--except-log "$exceptlog" --symfs "$(job_symfs)") start dur
         if [ -f "$job/out/info.txt" ]; then
             start=$(sed -n 's/^Start time: *//p' "$job/out/info.txt" | head -n 1)
@@ -381,19 +381,19 @@ process_job() {
                 [ -s "$job/out/except_report.md" ]; then
             outputs="$outputs except_report.md"
             local nrec nwin
-            nrec=$(sed -n 's/^| 异常记录 | \([0-9]*\) 条.*/\1/p' "$job/out/except_report.md" | head -n 1)
+            nrec=$(sed -n 's/^| Exception records | \([0-9]*\).*/\1/p' "$job/out/except_report.md" | head -n 1)
             nwin=$(grep -c '^| [0-9]* | ★ ' "$job/out/except_report.md")
             if [ "${nwin:-0}" -gt 0 ]; then
-                warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "采集期间有 $nwin 次进程崩溃，见“异常报告”")
+                warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "$nwin process crash(es) during the capture, see \"Exception Report\"")
             elif [ "${nrec:-0}" -gt 0 ]; then
-                notes=$(printf '%s%s%s' "$notes" "${notes:+$'\n'}" "异常日志中有 $nrec 条较早的崩溃记录，见“异常报告”")
+                notes=$(printf '%s%s%s' "$notes" "${notes:+$'\n'}" "The exception log has $nrec earlier crash record(s), see \"Exception Report\"")
             fi
-            grep -q '与固件版本不符' "$job/out/except_report.md" &&
-                warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "异常报告：符号表与崩溃时的固件版本不符，部分函数名无法解析")
+            grep -q 'Does not match the firmware version' "$job/out/except_report.md" &&
+                warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "Exception Report: the symbol table does not match the firmware version at the time of the crash, some function names cannot be resolved")
         else
             rm -f "$job/out/except_report.md"
-            log "异常报告生成失败" >> "$wlog"
-            warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "异常报告生成失败，详见处理日志")
+            log "Exception report generation failed" >> "$wlog"
+            warnings=$(printf '%s%s%s' "$warnings" "${warnings:+$'\n'}" "Exception report generation failed, see the Processing Log")
         fi
     fi
 
@@ -404,29 +404,29 @@ process_job() {
 
     outputs=$(echo "$outputs" | xargs | tr ' ' ',')
     if [ -z "$outputs" ] || [ "$outputs" = info.txt ]; then
-        write_status "$job" state=failed step="完成" error="没有生成任何结果，详见处理日志" \
+        write_status "$job" state=failed step="Done" error="No results were generated, see the Processing Log" \
             warnings="$warnings" notes="$notes" finished="$(date '+%Y-%m-%d %H:%M:%S')"
-        log "失败：没有生成任何结果" >> "$wlog"
+        log "Failed: no results were generated" >> "$wlog"
     else
-        write_status "$job" state=done step="完成" outputs="$outputs" warnings="$warnings" notes="$notes" \
+        write_status "$job" state=done step="Done" outputs="$outputs" warnings="$warnings" notes="$notes" \
             finished="$(date '+%Y-%m-%d %H:%M:%S')"
-        log "完成：$outputs" >> "$wlog"
+        log "Done: $outputs" >> "$wlog"
     fi
 }
 
-# ---------------- 上传的符号表 ----------------
+# ---------------- Uploaded symbol table ----------------
 
-# 删除目录：rootfs 中可能有只读目录，先加上写权限（chmod -R 不跟随符号链接）
+# Delete a directory: a rootfs may contain read-only directories, so add write permission first (chmod -R does not follow symlinks)
 remove_dir() {
     [ -e "$1" ] || [ -L "$1" ] || return 0
     chmod -R u+rwX "$1" 2>/dev/null
     rm -rf "$1"
 }
 
-# 已上传符号表（目录存在且根目录有 .perf-syms）
+# A symbol table is uploaded (the directory exists and has .perf-syms in its root)
 has_syms() { [ -f "$SYMFS_DIR/.perf-syms" ]; }
 
-# 生成火焰图用的符号目录：上传的符号表，没有时用空目录（gen_flame.sh 只解析内核函数名）
+# Symbol directory for the flame graphs: the uploaded symbol table, or an empty directory if none (gen_flame.sh then resolves only kernel function names)
 job_symfs() {
     if has_syms; then
         echo "$SYMFS_DIR"
@@ -436,56 +436,56 @@ job_symfs() {
     fi
 }
 
-# 在解压目录中找符号表根目录（export_syms.sh 生成的包，根目录有 .perf-syms，一般是 rootfs_syms/）
+# Find the symbol table root in the extracted directory (package made by export_syms.sh, .perf-syms in the root, usually rootfs_syms/)
 find_syms_root() {
     find "$1" -maxdepth 4 -type f -name .perf-syms -printf '%d %h\n' 2>/dev/null |
         sort -n | head -n 1 | cut -d' ' -f2- | grep .
 }
 
-# 旧版上传的符号目录（<数据目录>/symfs/rootfs_partition_unstripped）：是符号表时改名沿用，否则删除
+# Symbol directory uploaded by an old version (<data dir>/symfs/rootfs_partition_unstripped): renamed and reused if it is a symbol table, otherwise deleted
 migrate_symfs() {
     local old="$SYMFS_STATE/rootfs_partition_unstripped"
     [ "$old" != "$SYMFS_DIR" ] || return 0
     [ -e "$old" ] || [ -L "$old" ] || return 0
     if [ -f "$old/.perf-syms" ] && [ ! -e "$SYMFS_DIR" ]; then
         mv "$old" "$SYMFS_DIR" && json_update "$SYMFS_STATE/status.json" merge dir="$SYMFS_DIR" &&
-            log "符号表：$old 改名为 $SYMFS_DIR"
+            log "Symbol table: renamed $old to $SYMFS_DIR"
         return 0
     fi
-    log "符号表：删除旧版上传的符号目录 $old（网页只接受符号表包）"
+    log "Symbol table: deleting the symbol directory uploaded by an old version $old (the web page only accepts symbol table packages)"
     remove_dir "$old"
     has_syms || json_update "$SYMFS_STATE/status.json" reset state=none dir="$SYMFS_DIR" removed="$(now)" \
-        error="旧版上传的符号目录（rootfs_partition_unstripped）已删除，请上传 G4 编译生成的符号表包 <rootfs>.syms.tar.gz"
+        error="The symbol directory uploaded by an old version (rootfs_partition_unstripped) was deleted, please upload the symbol table package <rootfs>.syms.tar.gz built by G4"
 }
 
 symfs_fail() {
-    log "符号表：$1"
+    log "Symbol table: $1"
     json_update "$SYMFS_STATE/status.json" merge busy= error="$1"
 }
 
-# 添加：解压到临时目录，确认是 rootfs 后替换 SYMFS_DIR（新目录就绪前原目录保持不变）
+# Add: extract to a temporary directory and, once confirmed to be a rootfs, replace SYMFS_DIR (the old directory stays unchanged until the new one is ready)
 symfs_add() {
     local req=$1 name size uploaded
     name=$(json_get "$req/meta.json" name)
     size=$(json_get "$req/meta.json" size)
     uploaded=$(json_get "$req/meta.json" uploaded)
-    log "符号表：添加 $name"
-    json_update "$SYMFS_STATE/status.json" merge busy="正在解压 $name" error=
+    log "Symbol table: adding $name"
+    json_update "$SYMFS_STATE/status.json" merge busy="Extracting $name" error=
 
     local err
-    # 符号表包里只有目录、.sym 文件和指向 .sym 的符号链接
+    # A symbol table package contains only directories, .sym files and symlinks to .sym files
     if ! err=$(check_archive "$req/upload.tar.gz" "$MAX_SYMFS_EXTRACT_MB" "-dl"); then
-        symfs_fail "添加 $name 失败：$err"
+        symfs_fail "Adding $name failed: $err"
         return
     fi
 
     local parent stage
     parent=$(dirname "$SYMFS_DIR")
-    mkdir -p "$parent" || { symfs_fail "添加 $name 失败：无法创建 $parent"; return; }
-    stage=$(mktemp -d "$parent/.symfs-new.XXXXXX") || { symfs_fail "添加 $name 失败：无法在 $parent 创建临时目录"; return; }
+    mkdir -p "$parent" || { symfs_fail "Adding $name failed: cannot create $parent"; return; }
+    stage=$(mktemp -d "$parent/.symfs-new.XXXXXX") || { symfs_fail "Adding $name failed: cannot create a temporary directory in $parent"; return; }
 
-    # GNU tar（非 root）不恢复属主；指向绝对路径或含 .. 的符号链接先建占位文件、最后才创建，
-    # 不会经由链接把文件写到解压目录之外
+    # GNU tar (not root) does not restore owners; symlinks to absolute paths or containing .. are created as placeholder files first and made last,
+    # so no file is written outside the extraction directory through a link
     local errf rc=0
     errf=$(mktemp)
     LC_ALL=C tar -xzf "$req/upload.tar.gz" -C "$stage" --no-same-owner 2> "$errf" || rc=$?
@@ -493,7 +493,7 @@ symfs_add() {
     rm -f "$errf"
     if [ "$rc" -ne 0 ]; then
         remove_dir "$stage"
-        symfs_fail "添加 $name 失败：解压出错 $err"
+        symfs_fail "Adding $name failed: extraction error $err"
         return
     fi
     chmod -R u+rwX,go+rX "$stage" 2>/dev/null
@@ -501,16 +501,16 @@ symfs_add() {
     local root
     if ! root=$(find_syms_root "$stage"); then
         remove_dir "$stage"
-        symfs_fail "添加 $name 失败：不是符号表包（找不到 .perf-syms）。请上传 G4 编译生成的 G4_Builder/symbols/<rootfs>.syms.tar.gz"
+        symfs_fail "Adding $name failed: not a symbol table package (no .perf-syms found). Please upload G4_Builder/symbols/<rootfs>.syms.tar.gz built by G4"
         return
     fi
 
-    # 替换：新目录先移到旁边，再把旧目录换下来删除
+    # Replace: move the new directory next to it first, then swap out the old directory and delete it
     local fresh="$parent/.symfs-ready.$$" old=""
     remove_dir "$fresh"
     if ! mv "$root" "$fresh"; then
         remove_dir "$stage"
-        symfs_fail "添加 $name 失败：无法移动解压结果"
+        symfs_fail "Adding $name failed: cannot move the extracted result"
         return
     fi
     if [ -e "$SYMFS_DIR" ] || [ -L "$SYMFS_DIR" ]; then
@@ -519,7 +519,7 @@ symfs_add() {
         if ! mv "$SYMFS_DIR" "$old"; then
             remove_dir "$stage"
             remove_dir "$fresh"
-            symfs_fail "添加 $name 失败：无法替换 $SYMFS_DIR"
+            symfs_fail "Adding $name failed: cannot replace $SYMFS_DIR"
             return
         fi
     fi
@@ -532,44 +532,44 @@ symfs_add() {
     mb=$(du -sm "$SYMFS_DIR" | cut -f1)
     json_update "$SYMFS_STATE/status.json" reset state=ready name="$name" size="$size" uploaded="$uploaded" \
         installed="$(now)" files="$files" mb="$mb" dir="$SYMFS_DIR"
-    log "符号表：已就绪 $SYMFS_DIR（$files 个文件，$mb MB）"
+    log "Symbol table: ready $SYMFS_DIR ($files files, $mb MB)"
 }
 
 symfs_delete() {
-    log "符号表：删除 $SYMFS_DIR"
-    json_update "$SYMFS_STATE/status.json" merge busy="正在删除" error=
+    log "Symbol table: deleting $SYMFS_DIR"
+    json_update "$SYMFS_STATE/status.json" merge busy="Deleting" error=
     remove_dir "$SYMFS_DIR"
     if [ -e "$SYMFS_DIR" ]; then
-        symfs_fail "删除失败：请检查 $SYMFS_DIR 的权限"
+        symfs_fail "Delete failed: please check the permissions of $SYMFS_DIR"
         return
     fi
     json_update "$SYMFS_STATE/status.json" reset state=none dir="$SYMFS_DIR" removed="$(now)"
 }
 
-# 按提交顺序处理所有排队的添加/删除请求（在下一个任务开始前完成）
+# Process all queued add/delete requests in submission order (done before the next job starts)
 process_symfs_requests() {
     local req work="$SYMFS_STATE/.request"
     while :; do
         req=$(find "$INCOMING" -mindepth 1 -maxdepth 1 -type d -name 'symfs-*' -printf '%f\n' 2>/dev/null | sort | head -n 1)
         [ -n "$req" ] || return 0
         mkdir -p "$SYMFS_STATE"
-        # 先移出 incoming，表示已接手
+        # Move it out of incoming first, to mark it as taken over
         remove_dir "$work"
         if ! mv "$INCOMING/$req" "$work"; then
-            log "无法接手请求 $req"
+            log "Cannot take over request $req"
             rm -rf "${INCOMING:?}/$req"
             continue
         fi
         case "$req" in
             symfs-*-add) symfs_add "$work" ;;
             symfs-*-del) symfs_delete ;;
-            *) log "忽略无效的请求 $req" ;;
+            *) log "Ignoring invalid request $req" ;;
         esac
         remove_dir "$work"
     done
 }
 
-# 只保留最新的 MAX_JOBS 个已结束的任务
+# Keep only the newest MAX_JOBS finished jobs
 prune_jobs() {
     local n
     n=$(find "$JOBS" -mindepth 1 -maxdepth 1 -type d | wc -l)
@@ -577,36 +577,36 @@ prune_jobs() {
     find "$JOBS" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort | head -n $((n - MAX_JOBS)) |
         while read -r old; do
             grep -q '"running"' "$JOBS/$old/status.json" 2>/dev/null && continue
-            rm -rf "${JOBS:?}/$old" && log "删除旧任务 $old"
+            rm -rf "${JOBS:?}/$old" && log "Deleted old job $old"
         done
 }
 
 main() {
-    [ -d "$INCOMING" ] && [ -d "$JOBS" ] || { log "数据目录不完整：$DATA_DIR（请运行 install.sh）"; exit 1; }
+    [ -d "$INCOMING" ] && [ -d "$JOBS" ] || { log "Data directory incomplete: $DATA_DIR (run install.sh)"; exit 1; }
     for tool in "$GEN_FLAME" "$FLAMEGRAPH/flamegraph.pl"; do
-        [ -e "$tool" ] || log "警告：找不到 $tool，火焰图将无法生成（修改 $CONF）"
+        [ -e "$tool" ] || log "WARNING: $tool not found, flame graphs cannot be generated (edit $CONF)"
     done
 
-    # 同一时间只运行一个 worker
+    # Run only one worker at a time
     exec 9> "$DATA_DIR/.worker.lock"
-    flock -n 9 || { log "另一个 worker 正在运行"; exit 0; }
+    flock -n 9 || { log "Another worker is running"; exit 0; }
 
-    # 上次 worker 被中断时留下的 running 任务
+    # Jobs left running when the last worker was interrupted
     local st
     for st in "$JOBS"/*/status.json; do
         [ -f "$st" ] || continue
-        grep -q '"running"' "$st" && write_status "$(dirname "$st")" state=failed error="处理被中断（worker 退出），请删除后重新上传" \
+        grep -q '"running"' "$st" && write_status "$(dirname "$st")" state=failed error="Processing was interrupted (the worker exited), please delete the job and upload again" \
             finished="$(date '+%Y-%m-%d %H:%M:%S')"
     done
 
-    # 上次被中断的符号表操作
+    # Symbol table operation interrupted last time
     if grep -qs '"busy": "[^"]' "$SYMFS_STATE/status.json"; then
-        symfs_fail "上次操作被中断（worker 退出），请重新操作"
+        symfs_fail "The last operation was interrupted (the worker exited), please do it again"
     fi
     migrate_symfs
 
-    # 处理排队任务（按 ID 即上传时间顺序），处理期间新上传的也会被处理；
-    # 每个任务开始前先处理符号表的添加/删除请求
+    # Process the queued jobs (in ID order, i.e. upload time); jobs uploaded meanwhile are processed too;
+    # before each job, process the symbol table add/delete requests first
     local id
     while :; do
         process_symfs_requests
@@ -614,7 +614,7 @@ main() {
         [ -n "$id" ] || break
         case "$id" in
             [0-9]*-[0-9]*-[0-9a-f]*) process_job "$id" ;;
-            *) log "忽略无效的任务目录 $id"; rm -rf "${INCOMING:?}/$id" ;;
+            *) log "Ignoring invalid job directory $id"; rm -rf "${INCOMING:?}/$id" ;;
         esac
     done
     prune_jobs

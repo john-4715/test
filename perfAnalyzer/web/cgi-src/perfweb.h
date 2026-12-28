@@ -1,4 +1,4 @@
-// perfweb.h - upload.cgi、jobs.cgi、symfs.cgi 共用：数据目录、任务 ID、文件读写
+// perfweb.h - shared by upload.cgi, jobs.cgi, symfs.cgi: data directory, job IDs, file read/write
 #pragma once
 
 #include <string>
@@ -7,33 +7,33 @@
 #define DATA_DIR "/var/lib/perf-web"
 #endif
 
-// 数据目录。正式部署时为编译时的 DATA_DIR；dev-server.sh 通过环境变量 PERF_WEB_DATA 指定临时目录
+// Data directory. In a real deployment it is the DATA_DIR set at build time; dev-server.sh sets a temporary directory through the PERF_WEB_DATA environment variable
 std::string dataDir();
 
-// 任务 ID 格式：YYYYmmdd-HHMMSS-xxxx（x 为十六进制），按字符串排序即按时间排序
+// Job ID format: YYYYmmdd-HHMMSS-xxxx (x is hexadecimal); sorting as strings sorts by time
 bool validJobId(const std::string& id);
 std::string newJobId();
 
 bool isDir(const std::string& path);
 bool isFile(const std::string& path);
-// 读取整个文件，超过 maxBytes 时截断；文件不存在返回空串
+// Read a whole file, truncated beyond maxBytes; returns an empty string if the file does not exist
 std::string readFile(const std::string& path, size_t maxBytes = 1 << 20);
-// 递归删除目录（不跟随符号链接）
+// Delete a directory recursively (does not follow symlinks)
 bool removeTree(const std::string& path);
 
-// 只保留文件名部分，去掉控制字符，限制长度（仅用于页面显示）
+// Keep only the file name part, remove control characters, limit the length (for display in the page only)
 std::string cleanName(const std::string& raw, const std::string& def);
-// 当前时间 "YYYY-mm-dd HH:MM:SS"
+// Current time "YYYY-mm-dd HH:MM:SS"
 std::string nowString();
-// 写入整个文件
+// Write a whole file
 bool writeFile(const std::string& path, const std::string& content);
-// worker 写入的 JSON 对象原文；内容不像 JSON 对象时返回 fallback
+// Raw text of a JSON object written by the worker; returns fallback if the content does not look like a JSON object
 std::string rawObject(const std::string& path, const std::string& fallback);
 
-// 请求体长度（CONTENT_LENGTH）；没有内容时抛出 RequestError
+// Request body length (CONTENT_LENGTH); throws RequestError if there is no content
 long long contentLength();
-// 把请求体（gzip 文件）完整写入 path，返回字节数；不是 gzip 或接收不完整时抛出异常（调用方负责清理）
+// Write the whole request body (a gzip file) to path and return the byte count; throws if it is not gzip or was not fully received (the caller cleans up)
 long long receiveGzipBody(const std::string& path, long long length, const std::string& notGzipMsg);
 
-// 上传的符号表（<rootfs>.syms.tar.gz）：worker 写的状态 + 排队中的添加/删除请求，JSON 对象
+// Uploaded symbol table (<rootfs>.syms.tar.gz): state written by the worker + queued add/delete requests, as a JSON object
 std::string symfsStateJson();

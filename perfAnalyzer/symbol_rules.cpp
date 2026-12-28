@@ -150,7 +150,7 @@ bool isSyscallEntry(const string& n)
 	return startsWith(n, "el0_svc") || n == "vector_swi" || n == "ret_fast_syscall" || n == "__sys_trace" ||
 		   startsWith(n, "entry_SYSCALL") || n == "do_syscall_64" || startsWith(n, "__arm64_sys_") ||
 		   startsWith(n, "__arm64_compat_sys_") || startsWith(n, "__x64_sys_") || startsWith(n, "__ia32_sys_") ||
-		   // 32 位 ARM 等架构的内核里，系统调用实现直接命名为 sys_xxx
+		   // In the kernel of 32-bit ARM and other architectures, system call implementations are named sys_xxx directly
 		   startsWith(n, "sys_") || startsWith(n, "__se_sys_") || startsWith(n, "__do_sys_") ||
 		   startsWith(n, "compat_sys_");
 }
@@ -371,7 +371,7 @@ bool isUnresolved(const string& n) { return (!n.empty() && n[0] == '[') || start
 
 bool isLibName(const string& raw)
 {
-	// 地址帧：系统库的算库函数，其余（程序本身和自研库）算业务代码
+	// Address frames: those in system libraries count as library functions, the rest (the program itself and in-house libraries) as application code
 	if (isAddrFrame(raw))
 		return isSystemLibFile(raw.substr(0, raw.rfind("+0x")));
 	string n = stripVersion(raw);
@@ -386,7 +386,7 @@ bool isLibName(const string& raw)
 		startsWith(n, "void std::") || startsWith(n, "bool std::") || startsWith(n, "__cxa_"))
 		return true;
 	if (startsWith(n, "_"))
-		return true; // __xxx / _int_malloc / _dbus_xxx 等内部函数
+		return true; // Internal functions such as __xxx / _int_malloc / _dbus_xxx
 	static const vector<string> libPrefixes = {
 		"dbus_",
 		"g_",
@@ -409,7 +409,7 @@ bool isLibName(const string& raw)
 		"deflate",
 		"pthread_",
 		"sem_",
-		"do_futex_wait", // libpthread 内部函数（信号量等待）
+		"do_futex_wait", // libpthread internal function (semaphore wait)
 	};
 	for (const auto& p : libPrefixes)
 		if (startsWith(n, p))

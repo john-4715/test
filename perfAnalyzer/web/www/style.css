@@ -190,7 +190,7 @@ pre.log { margin: 0; padding: 10px; background: var(--code-bg); border-radius: 6
 .log-title { font-weight: 600; margin: 12px 0 6px; }
 .log-title:first-child { margin-top: 0; }
 
-/* Markdown 报告 */
+/* Markdown reports */
 .md { overflow-wrap: anywhere; }
 .md h1 { font-size: 20px; margin: 4px 0 12px; }
 .md h2 { font-size: 17px; margin: 22px 0 8px; padding-bottom: 4px; border-bottom: 1px solid var(--border); }
@@ -208,7 +208,7 @@ pre.log { margin: 0; padding: 10px; background: var(--code-bg); border-radius: 6
 .md blockquote { margin: 8px 0; padding: 2px 12px; border-left: 3px solid var(--border); color: var(--muted); }
 
 @media (max-width: 860px) {
-  /* 窄屏：上下排列，整页滚动（不再限制在一屏高度内） */
+  /* Narrow screens: stack vertically, the whole page scrolls (no longer limited to one screen height) */
   .layout { grid-template-columns: 1fr; padding: 12px; flex: none; }
   .jobs-card { max-height: 50vh; }
   .detail { min-height: 80vh; }

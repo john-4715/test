@@ -1,18 +1,18 @@
-// report_resolver.h - 把 PerfMonitor 瓶颈报告里的地址就地解析成名字
+// report_resolver.h - resolve the addresses in a PerfMonitor bottleneck report to names in place
 //
-// 板子上的程序是 strip 过的，瓶颈报告（bottleneck_report.txt）里的用户态调用点
-// 只能以地址出现。本模块在主机上用未 strip 的符号目录（--symfs）把它们解析成名字，
-// 输出一份注释后的报告（解析不了的地址保留原样）：
-//   ① "<库>+0x<偏移>" token（第 2 节“线程为何离开 CPU”等）        -> 换成函数名
-//   ③ 列式热点/缺页表的 "<库>  .  0x<地址>" 行（第 1、6 节）        -> 换成函数名
-//   ② 第 5 节“Most contended locks”的裸锁地址（需 --maps）         -> 追加 "=> 全局变量名"
+// The programs on the board are stripped, so the user space call sites in the bottleneck report (bottleneck_report.txt)
+// can only appear as addresses. This module resolves them to names on the host with the unstripped symbol directory (--symfs)
+// and writes an annotated report (addresses that cannot be resolved stay as they are):
+//   ① "<lib>+0x<offset>" tokens (section 2 "Why threads leave the CPU" etc.)   -> replaced by function names
+//   ③ column style hotspot/page fault rows "<lib>  .  0x<addr>" (sections 1, 6) -> replaced by function names
+//   ② bare lock addresses in section 5 "Most contended locks" (needs --maps)   -> appends "=> global variable name"
 //
-// 锁名（②）需要数据符号：完整的未 strip rootfs，或 export_syms.sh 导出的 .sym
-// 符号表包（其 "data" 行即数据符号）都可用。堆/匿名映射里的锁没有符号，无法命名。
+// Lock names (②) need data symbols: a complete unstripped rootfs, or the .sym symbol table package exported by
+// export_syms.sh (its "data" lines are the data symbols) both work. Locks in heap/anonymous mappings have no symbol and cannot be named.
 #pragma once
 
 struct Options;
 
-// 入口：读 opt.resolveReport 指定的报告，用 opt.symfs / opt.mapsFile 解析，
-// 把注释后的报告写到标准输出。返回进程退出码。
+// Entry point: reads the report given by opt.resolveReport, resolves it with opt.symfs / opt.mapsFile,
+// and writes the annotated report to standard output. Returns the process exit code.
 int resolveReportFile(const Options& opt);

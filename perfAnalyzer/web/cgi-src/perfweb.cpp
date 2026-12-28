@@ -1,4 +1,4 @@
-// perfweb.cpp - upload.cgi、jobs.cgi、symfs.cgi 共用的工具函数
+// perfweb.cpp - utility functions shared by upload.cgi, jobs.cgi, symfs.cgi
 #include "perfweb.h"
 #include "cgi_common.h"
 
@@ -144,7 +144,7 @@ long long contentLength()
     char* end = nullptr;
     long long length = strtoll(lenStr.c_str(), &end, 10);
     if (lenStr.empty() || *end != '\0' || length <= 0)
-        throw RequestError("没有收到文件内容");
+        throw RequestError("No file content received");
     return length;
 }
 
@@ -152,7 +152,7 @@ long long receiveGzipBody(const std::string& path, long long length, const std::
 {
     FILE* out = fopen(path.c_str(), "wb");
     if (!out)
-        throw std::runtime_error("无法写入 " + path);
+        throw std::runtime_error("Cannot write " + path);
 
     long long got = 0;
     char buf[65536];
@@ -162,7 +162,7 @@ long long receiveGzipBody(const std::string& path, long long length, const std::
         size_t n = fread(buf, 1, want, stdin);
         if (n == 0)
             break;
-        // gzip 文件以 1f 8b 开头
+        // gzip files start with 1f 8b
         if (got == 0 && (n < 2 || static_cast<unsigned char>(buf[0]) != 0x1f ||
                          static_cast<unsigned char>(buf[1]) != 0x8b))
             headerOk = false;
@@ -175,15 +175,15 @@ long long receiveGzipBody(const std::string& path, long long length, const std::
     if (!headerOk)
         throw RequestError(notGzipMsg);
     if (!writeOk || got != length)
-        throw std::runtime_error("文件接收不完整（" + std::to_string(got) + " / " +
-                                 std::to_string(length) + " 字节）");
+        throw std::runtime_error("File not fully received (" + std::to_string(got) + " / " +
+                                 std::to_string(length) + " bytes)");
     return got;
 }
 
 std::string symfsStateJson()
 {
     std::string base = dataDir();
-    // 排队中的请求：incoming/symfs-<id>-add|del（按时间顺序）
+    // Queued requests: incoming/symfs-<id>-add|del (in time order)
     std::vector<std::string> names;
     if (DIR* d = opendir((base + "/incoming").c_str())) {
         while (struct dirent* e = readdir(d)) {

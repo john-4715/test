@@ -1,4 +1,4 @@
-// report_resolver.cpp - 见 report_resolver.h
+// report_resolver.cpp - see report_resolver.h
 #include "report_resolver.h"
 #include "elf_symbolizer.h"
 #include "options.h"
@@ -38,7 +38,7 @@ string hexStr(uint64_t v)
 	return buf;
 }
 
-// 一条内存映射（/proc/PID/maps，包含数据段等所有权限，与 Symbolizer 里只保留可执行段的不同）
+// One memory mapping (/proc/PID/maps, includes data segments and all permissions, unlike Symbolizer which keeps only executable segments)
 struct MapEnt
 {
 	uint64_t start = 0, end = 0;
@@ -51,7 +51,7 @@ class ReportResolver
 	explicit ReportResolver(const Options& opt)
 		: opt_(opt), symfs_(normDir(opt.symfs)), sym_(symfs_)
 	{
-		sym_.setLoadData(true); // ② 锁名需要数据符号，须在首次 getElf 前开启
+		sym_.setLoadData(true); // ② lock names need data symbols, must be enabled before the first getElf
 	}
 
 	int run()
@@ -59,7 +59,7 @@ class ReportResolver
 		ifstream in(opt_.resolveReport);
 		if (!in)
 		{
-			cerr << "无法打开报告: " << opt_.resolveReport << "\n";
+			cerr << "Cannot open the report: " << opt_.resolveReport << "\n";
 			return 1;
 		}
 		vector<string> lines;
@@ -73,23 +73,23 @@ class ReportResolver
 		if (!opt_.mmapEvents.empty())
 			loadMmapEvents(opt_.mmapEvents);
 
-		// ②：先定位第 5 节锁表的行
-		unordered_map<size_t, string> lockRows; // 行号 -> 锁地址 "0x..."
+		// ②: first locate the rows of the lock table in section 5
+		unordered_map<size_t, string> lockRows; // Line number -> lock address "0x..."
 		scanLockRows(lines, lockRows);
 
-		// 逐行注释：① 函数 token，③ 列式热点/缺页行，② 锁行
+		// Annotate line by line: ① function tokens, ③ column style hotspot/page fault rows, ② lock rows
 		for (size_t i = 0; i < lines.size(); i++)
 		{
-			string l = absTokens_.empty() ? lines[i] : convertAbsTokens(lines[i]); // 全量采集："库@0x运行地址" -> "库+0x偏移"
+			string l = absTokens_.empty() ? lines[i] : convertAbsTokens(lines[i]); // System-wide capture: "lib@0xruntime address" -> "lib+0xoffset"
 			l = annotateFuncTokens(l); // ①
-			l = annotateHotspot(l);					 // ③（① 已注释过的行末尾不再是 0x，不会重复匹配）
-			l = annotateHotspotRow(l);				 // ③ Markdown 表格版（第 1 节热点、第 6 节缺页位置）
+			l = annotateHotspot(l);					 // ③ (lines already annotated by ① no longer end with 0x, so they do not match again)
+			l = annotateHotspotRow(l);				 // ③ Markdown table version (section 1 hotspots, section 6 page fault locations)
 			auto it = lockRows.find(i);
 			if (it != lockRows.end() && !opt_.mapsFile.empty())
-				l = annotateLock(l, it->second); // ②（需 --maps）
+				l = annotateLock(l, it->second); // ② (needs --maps)
 			lines[i] = l;
 		}
-		// 地址已换成函数名：改掉说明里“lib+0xoffset 是文件内地址，请用 addr2line 解析”那句
+		// Addresses were replaced by function names: change the sentence "lib+0xoffset is the address in the file, resolve it with addr2line" in the notes
 		if (funcNamed_ > 0)
 		{
 			for (auto& l : lines)
@@ -103,19 +103,19 @@ class ReportResolver
 		for (const auto& l : lines)
 			cout << l << "\n";
 
-		// 统计到标准错误
-		cerr << "符号目录: " << symfs_ << "（文件 " << index_.size() << "）\n";
+		// Statistics to standard error
+		cerr << "Symbol directory: " << symfs_ << " (files: " << index_.size() << ")\n";
 		if (!absTokens_.empty())
-			cerr << "运行地址（库@0x...）: " << absTotal_ << "，按 MMAP 记录换算成偏移: " << absConverted_ << "\n";
-		cerr << "① ③ 函数地址: " << funcTotal_ << "，解析到函数: " << funcNamed_ << "\n";
+			cerr << "Runtime addresses (lib@0x...): " << absTotal_ << ", converted to offsets with the MMAP records: " << absConverted_ << "\n";
+		cerr << "① ③ function addresses: " << funcTotal_ << ", resolved to functions: " << funcNamed_ << "\n";
 		if (!missingLibs_.empty())
 		{
-			cerr << "没有未 strip 文件的库 " << missingLibs_.size() << " 个: ";
+			cerr << "Libraries without an unstripped file: " << missingLibs_.size() << ": ";
 			size_t k = 0;
 			for (auto& s : missingLibs_)
 			{
 				if (k++)
-					cerr << "、";
+					cerr << ", ";
 				if (k > 10)
 				{
 					cerr << "...";
@@ -128,9 +128,9 @@ class ReportResolver
 		if (!lockRows.empty())
 		{
 			if (opt_.mapsFile.empty())
-				cerr << "第 5 节有 " << lockRows.size() << " 个锁地址，但未提供 --maps，无法解析锁名\n";
+				cerr << "Section 5 has " << lockRows.size() << " lock addresses, but --maps was not given, lock names cannot be resolved\n";
 			else
-				cerr << "② 锁地址: " << lockRows.size() << "，解析到全局/静态变量: " << lockNamed_ << "\n";
+				cerr << "② lock addresses: " << lockRows.size() << ", resolved to global/static variables: " << lockNamed_ << "\n";
 		}
 		return 0;
 	}
@@ -139,30 +139,30 @@ class ReportResolver
 	const Options& opt_;
 	string symfs_;
 	Symbolizer sym_;
-	unordered_map<string, string> index_;	// 基名 -> 符号目录下的绝对路径（首个为准）
-	unordered_map<string, string> libPath_; // 库基名 -> 匹配到的路径（"" = 找不到，带缓存）
+	unordered_map<string, string> index_;	// Base name -> absolute path under the symbol directory (the first one wins)
+	unordered_map<string, string> libPath_; // Library base name -> matched path ("" = not found, cached)
 	vector<MapEnt> maps_;
-	unordered_map<string, uint64_t> loadBase_; // 文件路径 -> 最低映射起始（加载基址）
+	unordered_map<string, uint64_t> loadBase_; // File path -> lowest mapping start (load base)
 	set<string> missingLibs_;
 	size_t funcTotal_ = 0, funcNamed_ = 0, lockNamed_ = 0;
-	// MMAP 记录（--mmap-events）：库基名 -> 映射 (起始, 结束, 文件偏移)，进程不同但同一文件的都放在一起
+	// MMAP records (--mmap-events): library base name -> mappings (start, end, file offset), mappings of the same file from different processes are kept together
 	struct Mmap
 	{
 		uint64_t start, end, pgoff;
 		int pid;
 	};
 	unordered_map<string, vector<Mmap>> absTokens_;
-	unordered_map<int, int> pidOfTid_; // FORK 记录：线程号 -> 进程号
+	unordered_map<int, int> pidOfTid_; // FORK records: thread ID -> process ID
 	size_t absTotal_ = 0, absConverted_ = 0;
 
-	// "... PERF_RECORD_MMAP2 pid/tid: [0xSTART(0xLEN) @ PGOFF ...]: prot /path" 或
+	// "... PERF_RECORD_MMAP2 pid/tid: [0xSTART(0xLEN) @ PGOFF ...]: prot /path" or
 	// "... PERF_RECORD_MMAP pid/tid: [0xSTART(0xLEN) @ 0xPGOFF]: x /path"
 	void loadMmapEvents(const string& file)
 	{
 		ifstream in(file);
 		if (!in)
 		{
-			cerr << "警告：无法读取 --mmap-events 文件 " << file << "\n";
+			cerr << "WARNING: cannot read the --mmap-events file " << file << "\n";
 			return;
 		}
 		string l;
@@ -199,7 +199,7 @@ class ReportResolver
 		}
 	}
 
-	// 文件是 ET_EXEC（地址就是链接地址）：1；ET_DYN：0；不知道：-1（符号目录里没有该文件时，名字带 .so 的按 ET_DYN）
+	// The file is ET_EXEC (the address is the link address): 1; ET_DYN: 0; unknown: -1 (when the file is not in the symbol directory, names containing .so count as ET_DYN)
 	int isExecFile(const string& lib)
 	{
 		string abs = matchFile(lib);
@@ -213,7 +213,7 @@ class ReportResolver
 		return lib.find(".so") != string::npos ? 0 : -1;
 	}
 
-	// 行中 "thread <名字>(<tid>)" 的线程所在的进程
+	// Process of the thread in "thread <name>(<tid>)" in the line
 	set<int> linePids(const string& line) const
 	{
 		set<int> out;
@@ -232,8 +232,8 @@ class ReportResolver
 		return out;
 	}
 
-	// "库@0x运行地址"：所有包含该地址的同一文件的映射换算出的偏移都相同时换成 "库+0x偏移"（库被不同进程映射到
-	// 不同地址、同一个运行地址可能对应不同偏移时保留原样）
+	// "lib@0xruntime address": replaced by "lib+0xoffset" when all mappings of the same file that contain the address give the same offset (kept
+	// as is when the library is mapped at different addresses by different processes and one runtime address can map to different offsets)
 	string convertAbsTokens(const string& line)
 	{
 		string out;
@@ -267,7 +267,7 @@ class ReportResolver
 			for (const Mmap& mp : m->second)
 				if (va >= mp.start && va < mp.end)
 					offs.insert(exec == 1 ? va : va - mp.start + mp.pgoff);
-			// 不同进程换算出不同偏移：同一行写了线程（"thread 名字(tid)"，第 8 节的 Where）时只看它所在进程的映射
+			// Different processes give different offsets: when the line names a thread ("thread name(tid)", the Where of section 8), only look at the mappings of its process
 			if (offs.size() > 1)
 			{
 				set<int> pids = linePids(line);
@@ -298,7 +298,7 @@ class ReportResolver
 		return d;
 	}
 
-	// 把符号目录下的绝对路径转成相对路径，交给 root_ = symfs_ 的 Symbolizer
+	// Convert the absolute path under the symbol directory to a relative path, for the Symbolizer with root_ = symfs_
 	string toRel(const string& abs) const
 	{
 		if (startsWith(abs, symfs_))
@@ -327,14 +327,14 @@ class ReportResolver
 			if (lstat(full.c_str(), &st) != 0)
 				continue;
 			if (S_ISLNK(st.st_mode))
-				continue; // 不跟随符号链接，避免环
+				continue; // Do not follow symbolic links, to avoid loops
 			if (S_ISDIR(st.st_mode))
 				walk(full);
 			else if (S_ISREG(st.st_mode))
 			{
-				index_.emplace(name, full); // 首个为准
-				// 符号表包是 <文件>.sym（没有 ELF 本体）：也以去掉 .sym 的名字登记，
-				// 指向 getElf 期望的逻辑路径（它会自动补 .sym 读取）
+				index_.emplace(name, full); // The first one wins
+				// A symbol table package has <file>.sym (without the ELF itself): also register it under the name without .sym,
+				// pointing to the logical path getElf expects (it adds .sym automatically when reading)
 				if (endsWith(name, ".sym"))
 					index_.emplace(name.substr(0, name.size() - 4), full.substr(0, full.size() - 4));
 			}
@@ -342,7 +342,7 @@ class ReportResolver
 		closedir(d);
 	}
 
-	// 库基名 -> 符号目录下的文件；允许 .so 版本号不同（libdbus-1.so.3 -> libdbus-1.so.3.19.11）
+	// Library base name -> file under the symbol directory; .so version numbers may differ (libdbus-1.so.3 -> libdbus-1.so.3.19.11)
 	string matchFile(const string& lib)
 	{
 		auto cached = libPath_.find(lib);
@@ -364,7 +364,7 @@ class ReportResolver
 						cands.push_back(kv.second);
 				sort(cands.begin(), cands.end());
 				for (auto& p : cands)
-					if (startsWith(baseName(p), lib)) // 更贴近完整 token 的优先
+					if (startsWith(baseName(p), lib)) // The one closer to the complete token wins
 					{
 						res = p;
 						break;
@@ -377,7 +377,7 @@ class ReportResolver
 		return res;
 	}
 
-	// 解析一个 "<库> 偏移" 的函数名（① ③ 共用）
+	// Resolve the function name of one "<lib> offset" (shared by ① and ③)
 	bool resolveFunc(const string& lib, const string& hex, string& func)
 	{
 		funcTotal_++;
@@ -399,11 +399,11 @@ class ReportResolver
 		return false;
 	}
 
-	// PerfMonitor 报告第 2 节表头的说明（BnReport.cpp）："...; lib+0xoffset is the address in the file,
-	// resolve it on the host with addr2line ... or gdb "info symbol"; ..."。替换到下一个 ';' 为止
+	// Note in the table header of section 2 of the PerfMonitor report (BnReport.cpp): "...; lib+0xoffset is the address in the file,
+	// resolve it on the host with addr2line ... or gdb "info symbol"; ...". Replaced up to the next ';'
 	static void fixAddressNote(string& l)
 	{
-		// 第 1 节热点表下的说明
+		// Note under the hotspot table of section 1
 		static const string hotNote = "(user space programs are stripped, only addresses are shown; function names and flame graph: see section 8)";
 		size_t h = l.find(hotNote);
 		if (h != string::npos)
@@ -427,10 +427,10 @@ class ReportResolver
 				  "resolved stay lib+0xoffset (the address in the file)");
 	}
 
-	// 第 2 节每个原因的线程表、位置表和 pthread mutex 说明，与 perf-web 等待报告（线程分布、等待位置、
-	// 锁按调用点）重复且更粗略：从 "Main threads and user space locations per reason" 到
-	// "Threads that switch most often:" 之前，换成一行指向等待报告。两处都在 ```text 块里，删掉中间的
-	// 代码块结束/开始后仍然配对
+	// The per-reason thread table, location table and pthread mutex notes of section 2 repeat the perf-web wait report (thread distribution, wait locations,
+	// locks by call site) in less detail: from "Main threads and user space locations per reason" up to
+	// "Threads that switch most often:", replace them by one line pointing to the wait report. Both are inside ```text blocks, after deleting the
+	// code block end/start in between they are still paired
 	static void dropReasonDetails(vector<string>& lines)
 	{
 		size_t sec = string::npos, a = string::npos, t = string::npos;
@@ -458,20 +458,20 @@ class ReportResolver
 			return;
 		vector<string> out(lines.begin(), lines.begin() + a);
 		out.push_back("Threads and user space call sites per reason, pthread mutex waits by call site: see the wait report "
-					  "of perf-web (等待报告, sections 2-4), it has the full call stacks and the waiting time per thread");
+					  "of perf-web (Wait Report, sections 2-4), it has the full call stacks and the waiting time per thread");
 		out.push_back("");
 		out.insert(out.end(), lines.begin() + t, lines.end());
 		lines.swap(out);
 	}
 
-	// 第 2 节（Why threads leave the CPU）：每个原因下有一张线程表和一张位置表，原因名 "  [reason]"
-	// 原本在 ```text 代码块里，不显眼。改成 "#### reason" 小标题；位置表表头的长说明只在节首说一次
+	// Section 2 (Why threads leave the CPU): each reason has a thread table and a location table, the reason name "  [reason]"
+	// was inside a ```text code block and hard to see. Change it to a "#### reason" subheading; the long note of the location table header is given only once at the start of the section
 	static void reasonHeadings(vector<string>& lines)
 	{
 		static const string locHdr = "user space location (function names and call paths: wait report of perf-web, section 8)";
 		vector<string> out;
 		bool sec2 = false, inText = false;
-		size_t blockStart = 0; // out 中当前 ```text 的位置
+		size_t blockStart = 0; // Position of the current ```text in out
 		for (const string& l : lines)
 		{
 			if (l.rfind("## ", 0) == 0)
@@ -481,7 +481,7 @@ class ReportResolver
 				out.push_back(l);
 				continue;
 			}
-			if (l.empty() && !out.empty() && out.back().empty()) // 去掉代码块后留下的连续空行
+			if (l.empty() && !out.empty() && out.back().empty()) // Remove consecutive empty lines left after code blocks
 				continue;
 			if (!inText && l.rfind("```text", 0) == 0)
 			{
@@ -493,7 +493,7 @@ class ReportResolver
 			if (inText && l == "```")
 			{
 				inText = false;
-				if (out.size() == blockStart + 1) // 空代码块：去掉
+				if (out.size() == blockStart + 1) // Empty code block: remove it
 					out.pop_back();
 				else
 					out.push_back(l);
@@ -503,7 +503,7 @@ class ReportResolver
 			if (inText && a != string::npos && l[a] == '[' && l.back() == ']' && l.size() - a > 2 &&
 				l.compare(a, 3, "[!]") != 0)
 			{
-				// 结束当前代码块（空的就去掉），写小标题，再开一个代码块接住后面的行
+				// End the current code block (remove it if empty), write the subheading, then open a code block for the following lines
 				if (out.size() == blockStart + 1)
 					out.pop_back();
 				else
@@ -528,7 +528,7 @@ class ReportResolver
 		lines.swap(out);
 	}
 
-	// 按 '|' 拆 Markdown 表格行（不拆 "\|"），返回去掉首尾空格的各格；不是表格行时返回空
+	// Split a Markdown table row at '|' (not at "\|"), returns the cells with leading/trailing spaces removed; returns empty when it is not a table row
 	static vector<string> splitRow(const string& l)
 	{
 		vector<string> cells;
@@ -549,8 +549,8 @@ class ReportResolver
 		return cells;
 	}
 
-	// 占比表 "| share | … | function (k = kernel) |"（第 1 节热点、第 6 节缺页位置）：同一函数内的不同地址
-	// 换成函数名后成了相同的行，合并成一行、占比相加，按占比从大到小重新排序；没有重复行的表不动
+	// Share table "| share | … | function (k = kernel) |" (section 1 hotspots, section 6 page fault locations): different addresses in the same function
+	// become identical rows after being replaced by the function name; merge them into one row, add the shares, sort by share descending; tables without duplicate rows are left alone
 	static void mergeShareTables(vector<string>& lines)
 	{
 		for (size_t i = 0; i + 1 < lines.size(); i++)
@@ -610,8 +610,8 @@ class ReportResolver
 		}
 	}
 
-	// 两列表格 "| 次数 | 位置 |"（第 2 节每个原因的用户态位置）：同一函数内的不同地址换成函数名后
-	// 成了相同的行，合并成一行、次数相加，按次数从大到小重新排序
+	// Two-column table "| count | location |" (per-reason user space locations of section 2): different addresses in the same function become
+	// identical rows after being replaced by the function name; merge them into one row, add the counts, sort by count descending
 	static bool splitTwoCells(const string& l, string& a, string& b)
 	{
 		if (l.size() < 2 || l[0] != '|' || l.back() != '|')
@@ -634,7 +634,7 @@ class ReportResolver
 		size_t i = 0;
 		while (i < lines.size())
 		{
-			// 表格：表头、分隔行（"| ---: | --- |"），然后是数据行
+			// Table: header, separator row ("| ---: | --- |"), then the data rows
 			string h1, h2, s1, s2;
 			if (i + 2 < lines.size() && splitTwoCells(lines[i], h1, h2) && splitTwoCells(lines[i + 1], s1, s2) &&
 				s1.find("---") != string::npos)
@@ -681,7 +681,7 @@ class ReportResolver
 		lines.swap(out);
 	}
 
-	// ① 行内所有 "<库>+0x<偏移>" token，解析成功的替换成函数名（解析不了的保留地址）
+	// ① all "<lib>+0x<offset>" tokens in the line, replaced by the function name when resolved (addresses that cannot be resolved stay)
 	string annotateFuncTokens(const string& line)
 	{
 		string out;
@@ -694,25 +694,25 @@ class ReportResolver
 				out += line.substr(i);
 				break;
 			}
-			// 向左取库基名
+			// Take the library base name to the left
 			size_t s = p;
 			while (s > 0 && isLibChar(line[s - 1]))
 				s--;
 			bool okLib = s < p && (isalpha((unsigned char)line[s]) || line[s] == '_');
-			// 相当于 (?<![\w@])：库名前一个字符不是单词字符或 @
+			// Equivalent to (?<![\w@]): the character before the library name is not a word character or @
 			bool boundary = s == 0 || !(isalnum((unsigned char)line[s - 1]) || line[s - 1] == '_' || line[s - 1] == '@');
 			size_t h = p + 3, e = h;
 			while (e < line.size() && isxdigit((unsigned char)line[e]))
 				e++;
 			if (!okLib || !boundary || e == h)
 			{
-				out += line.substr(i, (p + 3) - i); // 原样输出到 "+0x" 之后，继续找
+				out += line.substr(i, (p + 3) - i); // Copy as is up to after "+0x", keep searching
 				i = p + 3;
 				continue;
 			}
 			string lib = line.substr(s, p - s);
 			string hex = line.substr(h, e - h);
-			out += line.substr(i, s - i); // token 之前的内容原样输出
+			out += line.substr(i, s - i); // Copy the content before the token as is
 			string func;
 			if (resolveFunc(lib, hex, func))
 				out += func;
@@ -723,7 +723,7 @@ class ReportResolver
 		return out;
 	}
 
-	// ③ 列式热点/缺页行 "<库>  .  0x<地址>"（地址在行尾），解析成功替换成函数名
+	// ③ column style hotspot/page fault rows "<lib>  .  0x<addr>" (address at the end of the line), replaced by the function name when resolved
 	string annotateHotspot(const string& line)
 	{
 		static const regex hot(R"(([A-Za-z_][\w.+\-]*)[ \t]+\.[ \t]+0x([0-9A-Fa-f]+)[ \t]*$)");
@@ -736,8 +736,8 @@ class ReportResolver
 		return line.substr(0, m.position(0)) + func;
 	}
 
-	// ③ Markdown 表格行 "| … | <库> | . | 0x<地址> |"（第 1 节 CPU hotspots、第 6 节缺页位置），
-	// 解析成功把最后一格换成函数名（函数名里的 | 转义）
+	// ③ Markdown table rows "| … | <lib> | . | 0x<addr> |" (section 1 CPU hotspots, section 6 page fault locations),
+	// when resolved, the last cell is replaced by the function name (| in the function name escaped)
 	string annotateHotspotRow(const string& line)
 	{
 		static const regex row(
@@ -754,7 +754,7 @@ class ReportResolver
 		return line.substr(0, m.position(0)) + "| " + m[1].str() + " | . | " + f + " |";
 	}
 
-	// ② 锁行：把裸锁地址解析成全局/静态变量名
+	// ② lock rows: resolve bare lock addresses to global/static variable names
 	string annotateLock(const string& line, const string& addrHex)
 	{
 		uint64_t addr = strtoull(addrHex.c_str(), nullptr, 16);
@@ -798,7 +798,7 @@ class ReportResolver
 		ifstream in(file);
 		if (!in)
 		{
-			cerr << "警告：无法读取 --maps 文件 " << file << "\n";
+			cerr << "WARNING: cannot read the --maps file " << file << "\n";
 			return;
 		}
 		string line;
@@ -833,7 +833,7 @@ class ReportResolver
 		}
 	}
 
-	// 定位第 5 节 "Most contended locks" 表的数据行
+	// Locate the data rows of the table "Most contended locks" in section 5
 	void scanLockRows(const vector<string>& lines, unordered_map<size_t, string>& rows)
 	{
 		static const regex rowRe(R"(^\s+(0x[0-9a-fA-F]+)\s+\S.*$)");
@@ -864,7 +864,7 @@ class ReportResolver
 				continue;
 			}
 			if (gotRow || !trim(l).empty())
-				inSec = seenHdr = gotRow = false; // 表结束
+				inSec = seenHdr = gotRow = false; // End of the table
 		}
 	}
 };
@@ -875,7 +875,7 @@ int resolveReportFile(const Options& opt)
 {
 	if (opt.symfs.empty())
 	{
-		cerr << "错误：--resolve-report 需要 --symfs 指定未 strip 的符号目录（锁名另需 --maps）\n";
+		cerr << "ERROR: --resolve-report needs --symfs with the unstripped symbol directory (lock names also need --maps)\n";
 		return 1;
 	}
 	ReportResolver r(opt);

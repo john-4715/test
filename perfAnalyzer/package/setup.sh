@@ -1,47 +1,47 @@
 #!/bin/bash
-# setup.sh - 在 Ubuntu 虚拟机上安装 perf 火焰图分析网页服务（perfAnalyzer/web）及其运行环境
+# setup.sh - install the perf flame graph analysis web service (perfAnalyzer/web) and its runtime environment on an Ubuntu VM
 #
-# 安装包（build_package.sh 生成）的内容：
-#   src/perfAnalyzer   perfAnalyzer 工程：perf_analyzer 源码、script/gen_flame.sh、
-#                      web/（网页、CGI 源码、worker、install.sh）
-#   src/FlameGraph     flamegraph.pl 等脚本
-#   perf/              主机版 perf 及其依赖库（系统里没有能用的 perf 时使用）
-#   toolchain/<名称>/  （可选）交叉编译工具链：用于交叉编译；网页服务不需要
-# 符号表不在安装包中：部署后在网页上传 G4 编译生成的 <rootfs>.syms.tar.gz
+# Contents of the bundle (made by build_package.sh):
+#   src/perfAnalyzer   perfAnalyzer project: perf_analyzer source, script/gen_flame.sh,
+#                      web/ (web pages, CGI source, worker, install.sh)
+#   src/FlameGraph     flamegraph.pl and other scripts
+#   perf/              host perf and its libraries (used when the system has no working perf)
+#   toolchain/<name>/  (optional) cross toolchain: for cross-compiling; the web service does not need it
+# Symbol tables are not in the bundle: after deployment, upload the <rootfs>.syms.tar.gz built by G4 in the web page
 #
-# 安装位置：
-#   /opt/perf-web/{perfAnalyzer,FlameGraph,perf}（旧版安装包的 /opt/perf-web/G4 符号目录在更新时删除）
-#   /opt/<工具链名称>      与开发机路径相同（gen_flame.sh 和工程 Makefile 中写的是这个路径）
-#   网页、CGI、lighttpd 配置、systemd 单元、/var/lib/perf-web 由 perfAnalyzer/web/install.sh 安装
+# Install locations:
+#   /opt/perf-web/{perfAnalyzer,FlameGraph,perf} (the /opt/perf-web/G4 symbol directory of older bundles is deleted on update)
+#   /opt/<toolchain name>  same path as on the development machine (the path used in gen_flame.sh and the project Makefile)
+#   web pages, CGI, lighttpd configuration, systemd units and /var/lib/perf-web are installed by perfAnalyzer/web/install.sh
 #
-# 用法（在解压出的安装包目录中执行）：
-#   sudo ./setup.sh                    安装/更新
-#   sudo ./setup.sh --no-apt           离线安装：不调用 apt，缺少的软件包只提示
-#   sudo ./setup.sh --force-toolchain  工具链目录已存在时也覆盖
-#   sudo ./setup.sh --user NAME        worker 以 NAME 身份运行（默认执行 sudo 的用户）
-#   sudo ./setup.sh uninstall          卸载网页服务和 /opt/perf-web（保留任务数据和工具链）
-#   sudo ./setup.sh purge              同上，并删除任务数据 /var/lib/perf-web
+# Usage (run in the extracted bundle directory):
+#   sudo ./setup.sh                    install/update
+#   sudo ./setup.sh --no-apt           offline install: do not call apt, only report missing packages
+#   sudo ./setup.sh --force-toolchain  overwrite the toolchain directory even if it exists
+#   sudo ./setup.sh --user NAME        run the worker as NAME (default: the user running sudo)
+#   sudo ./setup.sh uninstall          uninstall the web service and /opt/perf-web (keep job data and toolchain)
+#   sudo ./setup.sh purge              same as above, and delete the job data /var/lib/perf-web
 
 set -uo pipefail
 
 BUNDLE=$(cd "$(dirname "$0")" && pwd)
 PREFIX=/opt/perf-web
-WEB_DIR=$PREFIX/perfAnalyzer/web     # 网页服务源码（install.sh 从这里部署）
-OLD_WEB_DIR=$PREFIX/perf_web         # 旧版安装包的位置（perf_web 与 perfAnalyzer 合并前）
+WEB_DIR=$PREFIX/perfAnalyzer/web     # web service source (install.sh deploys from here)
+OLD_WEB_DIR=$PREFIX/perf_web         # location used by older bundles (before perf_web was merged into perfAnalyzer)
 USE_APT=1
 FORCE_TOOLCHAIN=0
 WORKER_USER=${SUDO_USER:-}
 ACTION=install
 
-# 运行网页服务和 gen_flame.sh 需要的软件包
+# Packages needed to run the web service and gen_flame.sh
 APT_PKGS="lighttpd g++ make python3 perl file binutils tar gzip sudo util-linux coreutils"
-# 对应的命令（缺少时无法继续）
+# The matching commands (cannot continue without them)
 NEED_CMDS="lighttpd g++ make python3 perl file sudo flock timeout tar"
 
 log()  { echo "[$(date '+%H:%M:%S')] $*"; }
 step() { echo; echo "==== $* ===="; }
-warn() { echo "[$(date '+%H:%M:%S')] 警告: $*" >&2; }
-die()  { echo "[$(date '+%H:%M:%S')] 错误: $*" >&2; exit 1; }
+warn() { echo "[$(date '+%H:%M:%S')] WARNING: $*" >&2; }
+die()  { echo "[$(date '+%H:%M:%S')] ERROR: $*" >&2; exit 1; }
 
 usage() { sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; }
 
@@ -52,31 +52,31 @@ while [ $# -gt 0 ]; do
         --force-toolchain) FORCE_TOOLCHAIN=1 ;;
         --user) shift; WORKER_USER=${1:-} ;;
         -h|--help) usage; exit 0 ;;
-        *) usage; die "未知参数：$1" ;;
+        *) usage; die "unknown argument: $1" ;;
     esac
     shift
 done
 
-[ "$(id -u)" -eq 0 ] || die "请用 root 运行：sudo $0 $*"
+[ "$(id -u)" -eq 0 ] || die "run as root: sudo $0 $*"
 case "$WORKER_USER" in
-    ""|root) die "请用普通用户通过 sudo 运行，或用 --user 指定 worker 的运行用户（不能是 root）" ;;
-    *[!A-Za-z0-9._-]*) die "用户名格式不支持：$WORKER_USER" ;;
+    ""|root) die "run through sudo as a normal user, or give the worker user with --user (must not be root)" ;;
+    *[!A-Za-z0-9._-]*) die "unsupported user name format: $WORKER_USER" ;;
 esac
-id -u "$WORKER_USER" > /dev/null 2>&1 || die "用户不存在：$WORKER_USER"
+id -u "$WORKER_USER" > /dev/null 2>&1 || die "user does not exist: $WORKER_USER"
 
-# 复制目录：先复制到 <目标>.new，完成后再替换，失败时原目录保持不变
+# Copy a directory: copy to <dest>.new first, then replace; on failure the original directory stays unchanged
 install_tree() {
     local src=$1 dest=$2 owner=$3
     rm -rf "$dest.new"
     mkdir -p "$(dirname "$dest")"
-    cp -a "$src" "$dest.new" || { rm -rf "$dest.new"; die "复制 $src 失败"; }
+    cp -a "$src" "$dest.new" || { rm -rf "$dest.new"; die "copying $src failed"; }
     chown -R "$owner" "$dest.new"
     rm -rf "$dest"
     mv "$dest.new" "$dest"
 }
 
 # ---------------------------------------------------------------------------
-# 卸载
+# Uninstall
 # ---------------------------------------------------------------------------
 if [ "$ACTION" != install ]; then
     inst=""
@@ -84,28 +84,28 @@ if [ "$ACTION" != install ]; then
         [ -x "$f" ] && { inst=$f; break; }
     done
     if [ -n "$inst" ]; then
-        SUDO_USER=$WORKER_USER "$inst" "$ACTION" || warn "网页服务卸载出错"
+        SUDO_USER=$WORKER_USER "$inst" "$ACTION" || warn "error uninstalling the web service"
     fi
     if [ -L /usr/local/bin/perf ] && [ "$(readlink /usr/local/bin/perf)" = "$PREFIX/perf/perf" ]; then
         rm -f /usr/local/bin/perf
     fi
     rm -rf "$PREFIX"
-    log "已删除 $PREFIX"
+    log "Deleted $PREFIX"
     for tc in "$BUNDLE"/toolchain/*/; do
-        [ -d "$tc" ] && log "交叉编译工具链保留在 /opt/$(basename "$tc")，不需要时执行：sudo rm -rf /opt/$(basename "$tc")"
+        [ -d "$tc" ] && log "Cross toolchain kept in /opt/$(basename "$tc"); when no longer needed run: sudo rm -rf /opt/$(basename "$tc")"
     done
     exit 0
 fi
 
 [ -x "$BUNDLE/src/perfAnalyzer/web/install.sh" ] && [ -d "$BUNDLE/src/FlameGraph" ] ||
-    die "$BUNDLE 不是完整的安装包（缺少 src/perfAnalyzer/web 或 src/FlameGraph）"
-[ "$(uname -m)" = x86_64 ] || warn "本机是 $(uname -m)，安装包中的 perf 和工具链是 x86_64 版本"
+    die "$BUNDLE is not a complete bundle (src/perfAnalyzer/web or src/FlameGraph missing)"
+[ "$(uname -m)" = x86_64 ] || warn "this machine is $(uname -m), the perf and toolchain in the bundle are x86_64 versions"
 
-log "安装包：$BUNDLE"
+log "Bundle: $BUNDLE"
 [ -f "$BUNDLE/MANIFEST.txt" ] && sed 's/^/    /' "$BUNDLE/MANIFEST.txt"
 
 # ---------------------------------------------------------------------------
-step "[1/7] 检查依赖的软件包"
+step "[1/7] Check required packages"
 # ---------------------------------------------------------------------------
 missing=""
 for p in $APT_PKGS; do
@@ -113,32 +113,32 @@ for p in $APT_PKGS; do
 done
 if [ -n "$missing" ]; then
     if [ "$USE_APT" -eq 1 ]; then
-        log "安装：$missing"
+        log "Installing:$missing"
         export DEBIAN_FRONTEND=noninteractive
         # shellcheck disable=SC2086
         if ! apt-get install -y $missing; then
-            log "安装失败，先更新软件源再试"
+            log "Install failed, updating the package sources and retrying"
             # shellcheck disable=SC2086
-            apt-get update && apt-get install -y $missing || warn "apt 安装失败，请检查网络或软件源"
+            apt-get update && apt-get install -y $missing || warn "apt install failed, check the network or the package sources"
         fi
     else
-        warn "缺少软件包：$missing（--no-apt：请手动安装）"
+        warn "missing packages:$missing (--no-apt: install them manually)"
     fi
 else
-    log "软件包齐全"
+    log "All packages present"
 fi
 for c in $NEED_CMDS; do
-    command -v "$c" > /dev/null 2>&1 || die "找不到命令 $c，请先安装（apt-get install$missing）"
+    command -v "$c" > /dev/null 2>&1 || die "command $c not found, install it first (apt-get install$missing)"
 done
 
-# lighttpd 使用 80 端口，被其他服务占用时网页无法访问
+# lighttpd uses port 80; when another service occupies it the web page cannot be reached
 if command -v ss > /dev/null 2>&1; then
     owner=$(ss -ltnpH 'sport = :80' 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n 1)
-    [ -n "$owner" ] && [ "$owner" != lighttpd ] && warn "80 端口已被 $owner 占用，lighttpd 将无法启动（停用 $owner 或修改 /etc/lighttpd/lighttpd.conf 的 server.port）"
+    [ -n "$owner" ] && [ "$owner" != lighttpd ] && warn "port 80 is already used by $owner, lighttpd will not start (stop $owner or change server.port in /etc/lighttpd/lighttpd.conf)"
 fi
 
 # ---------------------------------------------------------------------------
-step "[2/7] 交叉编译工具链"
+step "[2/7] Cross toolchain"
 # ---------------------------------------------------------------------------
 found_tc=0
 for tc in "$BUNDLE"/toolchain/*/; do
@@ -147,90 +147,90 @@ for tc in "$BUNDLE"/toolchain/*/; do
     name=$(basename "$tc")
     dest="/opt/$name"
     if [ -d "$dest" ] && [ "$FORCE_TOOLCHAIN" -eq 0 ]; then
-        log "$dest 已存在，跳过（覆盖请加 --force-toolchain）"
+        log "$dest already exists, skipping (add --force-toolchain to overwrite)"
     else
-        log "安装 $dest（约 $(du -sh "$tc" | cut -f1)）"
+        log "Installing $dest (about $(du -sh "$tc" | cut -f1))"
         install_tree "$tc" "$dest" root:root
     fi
     gcc=$(find "$dest/bin" -maxdepth 1 -name '*-gcc' ! -name '*-cc*' | sort | head -n 1)
     if [ -n "$gcc" ] && "$gcc" --version > /dev/null 2>&1; then
-        log "  $(basename "$gcc")：$("$gcc" --version | head -n 1)"
+        log "  $(basename "$gcc"): $("$gcc" --version | head -n 1)"
     else
-        warn "$dest 中的编译器无法运行"
+        warn "the compiler in $dest cannot run"
     fi
 done
-[ "$found_tc" -eq 1 ] || log "安装包中没有工具链，跳过（gen_flame.sh 将无法核对板子上程序的版本）"
+[ "$found_tc" -eq 1 ] || log "No toolchain in the bundle, skipping (gen_flame.sh will not be able to check the version of the program on the board)"
 
 # ---------------------------------------------------------------------------
-step "[3/7] 安装 perfAnalyzer、FlameGraph 到 $PREFIX"
+step "[3/7] Install perfAnalyzer, FlameGraph to $PREFIX"
 # ---------------------------------------------------------------------------
 mkdir -p "$PREFIX"
 chmod 755 "$PREFIX"
-# perfAnalyzer 由 worker 用户编译（make 会写 build/、web/cgi-src/），属主是 worker 用户
+# perfAnalyzer is built by the worker user (make writes build/, web/cgi-src/), so the worker user owns it
 install_tree "$BUNDLE/src/perfAnalyzer" "$PREFIX/perfAnalyzer" "$WORKER_USER:$WORKER_USER"
 install_tree "$BUNDLE/src/FlameGraph" "$PREFIX/FlameGraph" root:root
-log "perfAnalyzer（含 web/）、FlameGraph 已安装"
-# 旧版安装包装的 G4 符号目录：网页只用上传的符号表，不再需要
+log "perfAnalyzer (with web/) and FlameGraph installed"
+# G4 symbol directory installed by older bundles: the web page only uses uploaded symbol tables, no longer needed
 if [ -d "$PREFIX/G4" ]; then
-    log "删除旧版安装包的符号目录 $PREFIX/G4（约 $(du -sh "$PREFIX/G4" | cut -f1)，网页现在只用上传的符号表）"
+    log "Deleting the symbol directory of the older bundle $PREFIX/G4 (about $(du -sh "$PREFIX/G4" | cut -f1); the web page now only uses uploaded symbol tables)"
     rm -rf "${PREFIX:?}/G4"
 fi
-log "符号表不在安装包中：部署后在网页“符号表”上传 G4 编译生成的 <rootfs>.syms.tar.gz"
+log "Symbol tables are not in the bundle: after deployment, upload the <rootfs>.syms.tar.gz built by G4 under \"Symbol Table\" in the web page"
 
 # ---------------------------------------------------------------------------
 step "[4/7] perf"
 # ---------------------------------------------------------------------------
-# Ubuntu 的 /usr/bin/perf 是包装脚本，只找与当前内核版本匹配的 linux-tools，找不到时报错退出
+# Ubuntu's /usr/bin/perf is a wrapper script that only looks for linux-tools matching the running kernel and exits with an error when not found
 perf_works() { "$1" --version > /dev/null 2>&1; }
 sys_perf=$(command -v perf 2>/dev/null || true)
 if [ -n "$sys_perf" ] && [ "$(readlink -f "$sys_perf")" != "$(readlink -f "$PREFIX/perf/perf" 2>/dev/null)" ] &&
    perf_works "$sys_perf"; then
-    log "使用系统的 perf：$sys_perf（$("$sys_perf" --version 2>&1)）"
+    log "Using the system perf: $sys_perf ($("$sys_perf" --version 2>&1))"
 elif [ -x "$BUNDLE/perf/perf.bin" ]; then
     mkdir -p "$PREFIX/perf/lib"
     install -m 755 "$BUNDLE/perf/perf.bin" "$PREFIX/perf/perf.bin"
-    # 只放系统中缺少的库，避免替换系统已有的版本
+    # Install only the libraries the system lacks, so existing system versions are not replaced
     nolib=""
     for so in $(ldd "$PREFIX/perf/perf.bin" 2>/dev/null | awk '/not found/ {print $1}'); do
         if [ -f "$BUNDLE/perf/lib/$so" ]; then
             install -m 644 "$BUNDLE/perf/lib/$so" "$PREFIX/perf/lib/$so"
-            log "  补充依赖库 $so"
+            log "  Adding library $so"
         else
             nolib="$nolib $so"
         fi
     done
     cat > "$PREFIX/perf/perf" << EOF
 #!/bin/sh
-# 安装包自带的 perf（setup.sh 生成）；lib/ 中只有系统缺少的库
+# perf shipped with the bundle (generated by setup.sh); lib/ holds only the libraries the system lacks
 LD_LIBRARY_PATH=$PREFIX/perf/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH} exec $PREFIX/perf/perf.bin "\$@"
 EOF
     chmod 755 "$PREFIX/perf/perf"
-    # /usr/local/bin 在 PATH 中排在 /usr/bin 前面（包括 systemd 服务的默认 PATH）
+    # /usr/local/bin comes before /usr/bin in PATH (including the default PATH of systemd services)
     ln -sf "$PREFIX/perf/perf" /usr/local/bin/perf
     if perf_works /usr/local/bin/perf; then
-        log "使用安装包自带的 perf：/usr/local/bin/perf（$(/usr/local/bin/perf --version 2>&1)）"
+        log "Using the perf shipped with the bundle: /usr/local/bin/perf ($(/usr/local/bin/perf --version 2>&1))"
     else
-        [ -n "$nolib" ] && warn "perf 缺少依赖库：$nolib"
-        warn "安装包自带的 perf 无法运行，请安装与内核匹配的 perf：sudo apt-get install linux-tools-generic linux-tools-\$(uname -r)"
+        [ -n "$nolib" ] && warn "perf is missing libraries:$nolib"
+        warn "the perf shipped with the bundle cannot run, install a perf matching the kernel: sudo apt-get install linux-tools-generic linux-tools-\$(uname -r)"
     fi
 else
-    warn "找不到可用的 perf，火焰图将无法生成：sudo apt-get install linux-tools-generic linux-tools-\$(uname -r)"
+    warn "no working perf found, flame graphs cannot be generated: sudo apt-get install linux-tools-generic linux-tools-\$(uname -r)"
 fi
 
 # ---------------------------------------------------------------------------
-step "[5/7] 编译 perf_analyzer（主机版本）"
+step "[5/7] Build perf_analyzer (host version)"
 # ---------------------------------------------------------------------------
-sudo -u "$WORKER_USER" make -s -C "$PREFIX/perfAnalyzer" || die "perf_analyzer 编译失败"
-file "$PREFIX/perfAnalyzer/build/perf_analyzer" | grep -q 'x86-64' || warn "perf_analyzer 不是 x86-64 程序"
+sudo -u "$WORKER_USER" make -s -C "$PREFIX/perfAnalyzer" || die "perf_analyzer build failed"
+file "$PREFIX/perfAnalyzer/build/perf_analyzer" | grep -q 'x86-64' || warn "perf_analyzer is not an x86-64 program"
 
 # ---------------------------------------------------------------------------
-step "[6/7] 配置并安装网页服务（lighttpd、CGI、worker）"
+step "[6/7] Configure and install the web service (lighttpd, CGI, worker)"
 # ---------------------------------------------------------------------------
-# 新安装：worker 配置模板中的路径改成本机的安装位置
+# New install: change the paths in the worker configuration template to the install locations on this machine
 conf_tpl="$WEB_DIR/worker/perf-web.conf"
 sed -i -e "s|^ANALYZER_DIR=.*|ANALYZER_DIR=$PREFIX/perfAnalyzer|" \
        -e "s|^FLAMEGRAPH=.*|FLAMEGRAPH=$PREFIX/FlameGraph|" "$conf_tpl"
-# 已安装过：install.sh 保留现有配置，只修正指向不存在目录的路径
+# Already installed: install.sh keeps the existing configuration; only fix paths that point to directories that do not exist
 conf=/etc/perf-web/perf-web.conf
 if [ -f "$conf" ]; then
     for kv in "ANALYZER_DIR=$PREFIX/perfAnalyzer" "FLAMEGRAPH=$PREFIX/FlameGraph"; do
@@ -238,19 +238,19 @@ if [ -f "$conf" ]; then
         cur=$(sed -n "s|^$key=||p" "$conf" | tail -n 1)
         if [ ! -d "$cur" ]; then
             sed -i "s|^$key=.*|$kv|" "$conf"
-            log "  $conf：$key 由 ${cur:-（空）} 改为 ${kv#*=}"
+            log "  $conf: $key changed from ${cur:-(empty)} to ${kv#*=}"
         fi
     done
 fi
-SUDO_USER=$WORKER_USER "$WEB_DIR/install.sh" || die "网页服务安装失败"
-# 旧版安装包把网页服务装在 $OLD_WEB_DIR，部署的文件已被上面覆盖，删除旧源码目录
+SUDO_USER=$WORKER_USER "$WEB_DIR/install.sh" || die "web service installation failed"
+# Older bundles installed the web service in $OLD_WEB_DIR; the deployed files were overwritten above, delete the old source directory
 if [ -d "$OLD_WEB_DIR" ]; then
     rm -rf "$OLD_WEB_DIR"
-    log "已删除旧版目录 $OLD_WEB_DIR（网页服务现在在 $WEB_DIR）"
+    log "Deleted the old directory $OLD_WEB_DIR (the web service is now in $WEB_DIR)"
 fi
 
 # ---------------------------------------------------------------------------
-step "[7/7] 检查"
+step "[7/7] Check"
 # ---------------------------------------------------------------------------
 ok=1
 check_url() {
@@ -265,25 +265,25 @@ except Exception as e:
 PY
 }
 for u in http://127.0.0.1/perf/ "http://127.0.0.1/perf/cgi-bin/jobs.cgi?op=list"; do
-    if check_url "$u" > /dev/null; then log "  $u 正常"; else warn "$u 无法访问（journalctl -u lighttpd）"; ok=0; fi
+    if check_url "$u" > /dev/null; then log "  $u OK"; else warn "$u cannot be reached (journalctl -u lighttpd)"; ok=0; fi
 done
-systemctl is-active --quiet perf-web-worker.path && log "  perf-web-worker.path 已启动" ||
-    { warn "perf-web-worker.path 没有运行（systemctl status perf-web-worker.path）"; ok=0; }
-command -v perf > /dev/null 2>&1 && perf --version > /dev/null 2>&1 && log "  perf 可用" || { warn "perf 不可用"; ok=0; }
+systemctl is-active --quiet perf-web-worker.path && log "  perf-web-worker.path started" ||
+    { warn "perf-web-worker.path is not running (systemctl status perf-web-worker.path)"; ok=0; }
+command -v perf > /dev/null 2>&1 && perf --version > /dev/null 2>&1 && log "  perf available" || { warn "perf not available"; ok=0; }
 if [ -f /var/lib/perf-web/symfs/rootfs_syms/.perf-syms ]; then
-    log "  符号表：$(sed -n 's/.*"name": "\([^"]*\)".*/\1/p' /var/lib/perf-web/symfs/status.json 2>/dev/null)"
+    log "  Symbol tables: $(sed -n 's/.*"name": "\([^"]*\)".*/\1/p' /var/lib/perf-web/symfs/status.json 2>/dev/null)"
 else
-    log "  符号表：未上传（在网页“符号表”上传 G4 编译生成的 <rootfs>.syms.tar.gz）"
+    log "  Symbol tables: not uploaded (upload the <rootfs>.syms.tar.gz built by G4 under \"Symbol Table\" in the web page)"
 fi
 
 ip=$(hostname -I 2>/dev/null | awk '{print $1}')
 echo
 if [ "$ok" -eq 1 ]; then
-    log "安装完成：http://${ip:-<本机IP>}/perf/"
+    log "Installation complete: http://${ip:-<this machine IP>}/perf/"
 else
-    log "安装完成，但有警告（见上方）。网页地址：http://${ip:-<本机IP>}/perf/"
+    log "Installation complete, with warnings (see above). Web address: http://${ip:-<this machine IP>}/perf/"
 fi
-log "后台处理日志：journalctl -u perf-web-worker.service -f"
+log "Background processing log: journalctl -u perf-web-worker.service -f"
 command -v ufw > /dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active' &&
-    log "防火墙 ufw 已启用，其他机器访问需放行 80 端口：sudo ufw allow 80/tcp"
+    log "Firewall ufw is enabled; to allow access from other machines open port 80: sudo ufw allow 80/tcp"
 exit 0

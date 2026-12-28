@@ -1,13 +1,13 @@
-// jobs.cpp - 任务列表、结果文件、删除任务（jobs.cgi）
+// jobs.cpp - job list, result files, job deletion (jobs.cgi)
 //
-// GET  jobs.cgi?op=list                         所有任务（排队中 + 已处理，新的在前）和上传的符号表状态
-// GET  jobs.cgi?op=file&id=<id>&name=<文件名>     读取结果文件（只允许白名单中的文件名）
-//                                    [&download=1] 以附件形式下载
-// POST jobs.cgi  {"op":"delete","id":"<id>"}     删除任务（处理中的任务不能删除）
-// POST jobs.cgi  {"op":"clear"}                 清空：删除除处理中以外的所有任务（含排队中的）
+// GET  jobs.cgi?op=list                         all jobs (queued + processed, newest first) and the uploaded symbol table state
+// GET  jobs.cgi?op=file&id=<id>&name=<file>     read a result file (only file names in the allow list)
+//                                    [&download=1] download as an attachment
+// POST jobs.cgi  {"op":"delete","id":"<id>"}     delete a job (a job being processed cannot be deleted)
+// POST jobs.cgi  {"op":"clear"}                 clear: delete all jobs except those being processed (including queued ones)
 //
-// 任务目录由 worker 写入：<数据目录>/jobs/<id>/{meta.json,status.json,out/...}；
-// 排队中的任务在 <数据目录>/incoming/<id>/，只有 meta.json 和 upload.tar.gz。
+// Job directories are written by the worker: <data dir>/jobs/<id>/{meta.json,status.json,out/...};
+// queued jobs are in <data dir>/incoming/<id>/, with only meta.json and upload.tar.gz.
 
 #include "cgi_common.h"
 #include "perfweb.h"
@@ -32,7 +32,7 @@ struct OutFile {
     const char* type;
 };
 
-// 允许读取的结果文件（都在 jobs/<id>/out/ 下）
+// Result files that may be read (all under jobs/<id>/out/)
 static const OutFile OUT_FILES[] = {
     {"flame.svg", "image/svg+xml"},
     {"flame_mem.svg", "image/svg+xml"},
@@ -72,14 +72,14 @@ static void opList()
         std::string dir = base + "/incoming/" + id;
         items.push_back({id, "{\"id\": " + jsonString(id) + ", \"meta\": " +
                                  rawObject(dir + "/meta.json", "{}") +
-                                 ", \"status\": {\"state\": \"queued\", \"step\": \"等待处理\"}}"});
+                                 ", \"status\": {\"state\": \"queued\", \"step\": \"Waiting to be processed\"}}"});
     }
     for (const auto& id : listIds(base + "/jobs")) {
         std::string dir = base + "/jobs/" + id;
         items.push_back({id, "{\"id\": " + jsonString(id) + ", \"meta\": " +
                                  rawObject(dir + "/meta.json", "{}") + ", \"status\": " +
                                  rawObject(dir + "/status.json",
-                                           "{\"state\": \"queued\", \"step\": \"等待处理\"}") +
+                                           "{\"state\": \"queued\", \"step\": \"Waiting to be processed\"}") +
                                  "}"});
     }
     std::sort(items.begin(), items.end(),
@@ -88,7 +88,7 @@ static void opList()
     JsonArray arr;
     for (const auto& it : items)
         arr.addRaw(it.second);
-    // 符号表状态也一起返回，页面只需轮询这一个接口
+    // The symbol table state is returned too, so the page only polls this one endpoint
     std::cout << "Status: 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n"
               << "Cache-Control: no-store\r\n\r\n"
               << "{\"jobs\": " << arr.str() << ", \"maxUploadMb\": " << MAX_UPLOAD_MB
@@ -99,22 +99,22 @@ static void opFile(const Params& q)
 {
     std::string id = q.get("id"), name = q.get("name");
     if (!validJobId(id))
-        throw RequestError("任务 ID 不正确");
+        throw RequestError("Invalid job ID");
     const OutFile* of = nullptr;
     for (const auto& f : OUT_FILES)
         if (name == f.name)
             of = &f;
     if (!of)
-        throw RequestError("不允许读取的文件：" + name);
+        throw RequestError("File not allowed: " + name);
 
     std::string path = dataDir() + "/jobs/" + id + "/out/" + name;
     if (!isFile(path)) {
-        respondError("404 Not Found", "文件不存在：" + name);
+        respondError("404 Not Found", "File not found: " + name);
         return;
     }
     FILE* f = fopen(path.c_str(), "rb");
     if (!f)
-        throw std::runtime_error("无法读取 " + name);
+        throw std::runtime_error("Cannot read " + name);
     struct stat st;
     fstat(fileno(f), &st);
 
@@ -140,24 +140,24 @@ static void opDelete(const Params& p)
 {
     std::string id = p.get("id");
     if (!validJobId(id))
-        throw RequestError("任务 ID 不正确");
+        throw RequestError("Invalid job ID");
     std::string base = dataDir();
 
     std::string queued = base + "/incoming/" + id;
     std::string done = base + "/jobs/" + id;
     if (isDir(queued)) {
         if (!removeTree(queued))
-            throw std::runtime_error("删除失败（worker 可能正在接手该任务），请稍后再试");
+            throw std::runtime_error("Delete failed (the worker may be taking over this job), please try again later");
     } else if (isDir(done)) {
         std::string status = readFile(done + "/status.json", 64 * 1024);
         if (status.find("\"running\"") != std::string::npos) {
-            respondError("409 Conflict", "任务正在处理，完成后才能删除");
+            respondError("409 Conflict", "The job is being processed and can only be deleted after it finishes");
             return;
         }
         if (!removeTree(done))
-            throw std::runtime_error("删除失败，请检查 " + done + " 的权限");
+            throw std::runtime_error("Delete failed, please check the permissions of " + done);
     } else {
-        respondError("404 Not Found", "任务不存在");
+        respondError("404 Not Found", "Job not found");
         return;
     }
     respond("200 OK", JsonObject().add("ok", true));
@@ -172,7 +172,7 @@ static void opClear()
 {
     std::string base = dataDir();
     int deleted = 0, running = 0, failed = 0;
-    // 排队中的任务（worker 可能恰好在接手，删除失败的计入 failed）
+    // Queued jobs (the worker may just be taking one over; failed deletions are counted in failed)
     for (const auto& id : listIds(base + "/incoming"))
         removeTree(base + "/incoming/" + id) ? deleted++ : failed++;
     for (const auto& id : listIds(base + "/jobs")) {
@@ -202,13 +202,13 @@ static void handle()
         else if (op == "file")
             opFile(q);
         else
-            throw RequestError("未知操作：" + op);
+            throw RequestError("Unknown operation: " + op);
         return;
     }
     if (method == "POST") {
         long long len = atoll(getenvStr("CONTENT_LENGTH").c_str());
         if (len <= 0 || len > 64 * 1024)
-            throw RequestError("请求体为空或过大");
+            throw RequestError("The request body is empty or too large");
         std::string body(static_cast<size_t>(len), '\0');
         size_t got = fread(&body[0], 1, body.size(), stdin);
         body.resize(got);
@@ -219,10 +219,10 @@ static void handle()
         else if (op == "clear")
             opClear();
         else
-            throw RequestError("未知操作：" + op);
+            throw RequestError("Unknown operation: " + op);
         return;
     }
-    throw RequestError("不支持的请求方法：" + method);
+    throw RequestError("Unsupported request method: " + method);
 }
 
 int main()

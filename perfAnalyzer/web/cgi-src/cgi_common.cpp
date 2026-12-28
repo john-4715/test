@@ -1,4 +1,4 @@
-// cgi_common.cpp - CGI 程序公用工具的实现
+// cgi_common.cpp - implementation of the shared CGI utilities
 #include "cgi_common.h"
 
 #include <fcntl.h>
@@ -18,7 +18,7 @@
 
 extern char** environ;
 
-// ---------------- JSON 输出 ----------------
+// ---------------- JSON output ----------------
 
 std::string jsonString(const std::string& s)
 {
@@ -75,11 +75,11 @@ JsonArray& JsonArray::add(const std::string& v) { return raw(jsonString(v)); }
 JsonArray& JsonArray::add(const JsonObject& v) { return raw(v.str()); }
 JsonArray& JsonArray::add(const JsonArray& v) { return raw(v.str()); }
 
-// ---------------- JSON 输入 ----------------
+// ---------------- JSON input ----------------
 
 namespace {
 
-// 只支持一层对象的 JSON 解析器
+// JSON parser that supports only a flat object
 class FlatJsonParser {
 public:
     explicit FlatJsonParser(const std::string& s) : s_(s) {}
@@ -89,11 +89,11 @@ public:
         std::map<std::string, std::string> out;
         skipWs();
         if (pos_ == s_.size())
-            return out;  // 空请求体按 {} 处理
+            return out;  // an empty request body is treated as {}
         if (s_[pos_] != '{') {
-            // 合法 JSON 但不是对象（如数组、字符串）时返回“格式不正确”，非法 JSON 返回“不是合法的 JSON”
+            // Valid JSON that is not an object (e.g. an array or string) gives "invalid format"; invalid JSON gives "not valid JSON"
             checkValidJson();
-            throw RequestError("请求格式不正确");
+            throw RequestError("Invalid request format");
         }
         pos_++;
         skipWs();
@@ -108,7 +108,7 @@ public:
                 skipWs();
                 bool isNull = false;
                 std::string value = parseScalar(isNull);
-                // 重复的键取最后一个；null 视为未提供
+                // the last of duplicate keys is used; null counts as not provided
                 if (isNull)
                     out.erase(key);
                 else
@@ -126,7 +126,7 @@ public:
     }
 
 private:
-    [[noreturn]] void invalid() { throw RequestError("请求不是合法的 JSON"); }
+    [[noreturn]] void invalid() { throw RequestError("The request is not valid JSON"); }
     char peek() const { return pos_ < s_.size() ? s_[pos_] : '\0'; }
     void skipWs()
     {
@@ -140,7 +140,7 @@ private:
         pos_++;
     }
 
-    // 顶层不是对象时，检查它是否至少是合法 JSON
+    // When the top level is not an object, check that it is at least valid JSON
     void checkValidJson()
     {
         skipValue();
@@ -182,7 +182,7 @@ private:
         if (c == '"')
             return parseString();
         if (c == '{' || c == '[')
-            throw RequestError("请求格式不正确：参数值不能是对象或数组");
+            throw RequestError("Invalid request format: parameter values cannot be objects or arrays");
         for (const char* lit : {"true", "false", "null"}) {
             size_t n = strlen(lit);
             if (s_.compare(pos_, n, lit) == 0) {
@@ -191,7 +191,7 @@ private:
                 return lit;
             }
         }
-        // 数字：按 JSON 语法检查，保留原文
+        // Number: checked against the JSON syntax, kept as written
         size_t start = pos_;
         if (peek() == '-') pos_++;
         if (!isdigit(static_cast<unsigned char>(peek()))) invalid();
@@ -276,7 +276,7 @@ private:
             case 't': out += '\t'; break;
             case 'u': {
                 unsigned cp = hex4();
-                // UTF-16 代理对
+                // UTF-16 surrogate pair
                 if (cp >= 0xD800 && cp <= 0xDBFF && s_.compare(pos_, 2, "\\u") == 0) {
                     size_t save = pos_;
                     pos_ += 2;
@@ -353,7 +353,7 @@ std::string Params::get(const std::string& key, const std::string& def) const
     return it == values_.end() ? def : it->second;
 }
 
-// ---------------- HTTP 响应 ----------------
+// ---------------- HTTP responses ----------------
 
 void respond(const char* status, const JsonObject& body)
 {
@@ -371,7 +371,7 @@ void respondError(const char* status, const std::string& msg)
     respond(status, JsonObject().add("error", msg));
 }
 
-// ---------------- 子进程 ----------------
+// ---------------- Child processes ----------------
 
 ProcessResult runProcess(const std::vector<std::string>& args, double timeoutSec,
                          const std::function<bool(const std::string&)>& onStdout)
@@ -379,11 +379,11 @@ ProcessResult runProcess(const std::vector<std::string>& args, double timeoutSec
     ProcessResult r;
     int outPipe[2], errPipe[2];
     if (pipe2(outPipe, O_CLOEXEC) != 0)
-        throw std::runtime_error(std::string("pipe 失败：") + strerror(errno));
+        throw std::runtime_error(std::string("pipe failed: ") + strerror(errno));
     if (pipe2(errPipe, O_CLOEXEC) != 0) {
         close(outPipe[0]);
         close(outPipe[1]);
-        throw std::runtime_error(std::string("pipe 失败：") + strerror(errno));
+        throw std::runtime_error(std::string("pipe failed: ") + strerror(errno));
     }
 
     posix_spawn_file_actions_t fa;
@@ -406,8 +406,8 @@ ProcessResult runProcess(const std::vector<std::string>& args, double timeoutSec
         close(outPipe[0]);
         close(errPipe[0]);
         if (rc == ENOENT)
-            throw RequestError("找不到 net-snmp 工具：" + args[0] + "，请检查 Makefile 中的 SNMP_BIN");
-        throw std::runtime_error("无法执行 " + args[0] + "：" + strerror(rc));
+            throw RequestError("net-snmp tool not found: " + args[0] + ", please check SNMP_BIN in the Makefile");
+        throw std::runtime_error("Cannot execute " + args[0] + ": " + strerror(rc));
     }
 
     using Clock = std::chrono::steady_clock;
@@ -468,7 +468,7 @@ ProcessResult runProcess(const std::vector<std::string>& args, double timeoutSec
     return r;
 }
 
-// ---------------- 其他 ----------------
+// ---------------- Other ----------------
 
 std::string getenvStr(const char* name)
 {

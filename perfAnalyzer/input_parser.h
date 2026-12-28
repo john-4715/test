@@ -1,4 +1,4 @@
-// input_parser.h - 解析 perf script 输出和折叠栈
+// input_parser.h - parse perf script output and folded stacks
 #pragma once
 
 #include <istream>
@@ -13,13 +13,13 @@ class Symbolizer;
 class InputParser
 {
   public:
-	// sym 不为空时，perf 未解析的用户态地址会通过 ELF 符号表解析
+	// When sym is not null, user space addresses that perf did not resolve are resolved through the ELF symbol table
 	explicit InputParser(const Options& opt, Symbolizer* sym = nullptr);
 
-	// 自动识别格式，返回 "script" 或 "folded"；读取后会把流复位到开头
+	// Detect the format automatically, returns "script" or "folded"; rewinds the stream to the start after reading
 	static std::string detectFormat(std::istream& in);
 
-	// 按指定格式解析，成功解析到样本返回 true
+	// Parse with the given format, returns true when samples were parsed
 	bool parse(std::istream& in, const std::string& format, Dataset& ds) const;
 
 	bool parsePerfScript(std::istream& in, Dataset& ds) const;
@@ -28,7 +28,7 @@ class InputParser
   private:
 	const Options& opt_;
 	Symbolizer* sym_;
-	std::unordered_set<int> mapsTids_; // --maps-threads：--maps 的映射只用于这些线程
+	std::unordered_set<int> mapsTids_; // --maps-threads: the --maps mappings are used only for these threads
 
 	void addStack(Dataset& ds, const std::string& comm, std::vector<Frame>& leafFirst, double w) const;
 	static Frame parseFrameLine(const std::string& line);

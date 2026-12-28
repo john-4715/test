@@ -1,22 +1,22 @@
-# Makefile - 编译 C++ CGI 程序，输出到 ../www/cgi-bin/
+# Makefile - build the C++ CGI programs into ../www/cgi-bin/
 #
-#   make                         编译
-#   make clean                   清理
+#   make                         build
+#   make clean                   clean
 #
-# 配置可以在命令行覆盖，例如：make MAX_UPLOAD_MB=2048
-# 修改配置后会自动重新编译。
+# Settings can be overridden on the command line, e.g.: make MAX_UPLOAD_MB=2048
+# Changing a setting triggers a rebuild automatically.
 
 CXX       ?= g++
 CXXFLAGS  ?= -O2
 CXXFLAGS  += -std=c++17 -Wall -Wextra
 LDFLAGS   ?=
 
-# ---- 配置 ----
-# 上传文件、任务结果所在目录（install.sh 创建，属主 www-data，worker 通过 www-data 组写入）
+# ---- Settings ----
+# Directory for uploaded files and job results (created by install.sh, owned by www-data; the worker writes through the www-data group)
 DATA_DIR       ?= /var/lib/perf-web
-# 上传文件大小上限（MB）
+# Maximum upload size (MB)
 MAX_UPLOAD_MB  ?= 1024
-# 符号表包（G4 编译生成的 <rootfs>.syms.tar.gz，通常几 MB）大小上限（MB）
+# Maximum size of the symbol table package (the <rootfs>.syms.tar.gz built by G4, usually a few MB) (MB)
 MAX_SYMFS_MB   ?= 256
 
 DEFS = -DDATA_DIR='"$(DATA_DIR)"' -DMAX_UPLOAD_MB=$(MAX_UPLOAD_MB) -DMAX_SYMFS_MB=$(MAX_SYMFS_MB)
@@ -29,7 +29,7 @@ OBJS     = cgi_common.o perfweb.o upload.o jobs.o symfs.o
 
 all: $(TARGETS)
 
-# 配置变化时也要重新编译：把参数写进 .config，内容变了才更新它的时间戳
+# Rebuild when the settings change too: write the parameters to .config, and update its timestamp only when the content changes
 .config: FORCE
 	@echo '$(DEFS)' | cmp -s - $@ || echo '$(DEFS)' > $@
 
@@ -51,6 +51,6 @@ $(OUT_DIR)/symfs.cgi: symfs.o perfweb.o cgi_common.o | $(OUT_DIR)
 clean:
 	rm -f $(TARGETS) $(OBJS) .config
 
-# 供 install.sh 读取配置，如 make -s print-DATA_DIR
+# Lets install.sh read settings, e.g. make -s print-DATA_DIR
 print-%:
 	@echo '$($*)'

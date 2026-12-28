@@ -1,38 +1,38 @@
-// symbol_rules.h - 函数名分类规则（内核/库/业务、系统调用入口、异常帧等）
+// symbol_rules.h - function name classification rules (kernel/library/application, system call entries, anomalous frames, etc.)
 #pragma once
 
 #include <string>
 #include <unordered_set>
 
-// 常见 libc/系统库函数名
+// Common libc/system library function names
 extern const std::unordered_set<std::string> kLibcNames;
 
-// libc 版本不匹配时常见的"不可能出现在热点里"的函数名
+// Function names that "cannot appear among the hotspots", common when the libc version does not match
 extern const std::unordered_set<std::string> kSuspiciousLibc;
 
-// 系统调用入口（用于判断一个样本是否处于系统调用中）
+// System call entries (used to decide whether a sample is inside a system call)
 bool isSyscallEntry(const std::string& n);
 
-// 中断、缺页等异常入口：用户态进入内核但不是系统调用
+// Exception entries such as interrupts and page faults: user space enters the kernel but not through a system call
 bool isExceptionEntry(const std::string& n);
 
-// 根据内核函数名推断内核架构："arm64" / "arm" / "x86_64"，无法判断返回空串
+// Infer the kernel architecture from kernel function names: "arm64" / "arm" / "x86_64", returns an empty string when unknown
 std::string kernelArchHint(const std::string& n);
 
-// 内核函数（折叠栈没有 _[k] 标记时的启发式判断）
+// Kernel function (heuristic when folded stacks have no _[k] marker)
 bool looksLikeKernel(const std::string& n);
 
-// 栈底异常帧：[perf-PID.map]、[JIT]、[unknown]
+// Anomalous root frames: [perf-PID.map], [JIT], [unknown]
 bool isRootAnomaly(const std::string& n);
 
-// 未解析帧：只有库名或 [unknown]
+// Unresolved frame: only a library name or [unknown]
 bool isUnresolved(const std::string& n);
 
-// 库函数 / 运行时函数（非业务代码）
+// Library function / runtime function (not application code)
 bool isLibName(const std::string& raw);
 
-// --addr 模式生成的地址帧，格式为 "文件名+0x链接地址"
+// Address frame generated in --addr mode, in the form "file name+0xlink address"
 bool isAddrFrame(const std::string& n);
 
-// 系统库文件名（libc、libstdc++ 等），用于区分地址帧属于系统库还是业务代码
+// System library file names (libc, libstdc++, etc.), used to tell whether an address frame belongs to a system library or to application code
 bool isSystemLibFile(const std::string& fileName);

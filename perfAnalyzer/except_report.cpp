@@ -1,4 +1,4 @@
-// except_report.cpp - 异常日志（ExceptLog.txt）分析，见 except_report.h
+// except_report.cpp - exception log (ExceptLog.txt) analysis, see except_report.h
 
 #include "except_report.h"
 
@@ -30,15 +30,15 @@ struct Frame
 	uint64_t ip = 0;
 	bool hasIp = false;
 	bool signalMark = false; // <signal handler called>
-	string gdbFunc;			 // gdb 给出的函数名（?? 表示未知）
-	string gdbLib;			 // from 后面的库
-	// 解析结果
-	string func;  // 最终显示的函数名
-	string where; // 库名+0x文件偏移
-	string lib;	  // 所在文件完整路径
-	string symName; // 符号表解析出的函数名
+	string gdbFunc;			 // function name given by gdb (?? means unknown)
+	string gdbLib;			 // library after "from"
+	// resolution results
+	string func;  // function name finally shown
+	string where; // library name+0x file offset
+	string lib;	  // full path of the file it is in
+	string symName; // function name resolved from the symbol table
 	bool symfsName = false;
-	bool symMismatch = false; // 该库的符号表与板子上的程序不是同一版本
+	bool symMismatch = false; // the symbol table of this library is not the same version as the program on the board
 };
 
 struct ScanAddr
@@ -56,7 +56,7 @@ struct MapEnt
 	string perms, path;
 };
 
-// gdb "thread apply all backtrace" 中的一个线程
+// one thread of gdb "thread apply all backtrace"
 struct Thread
 {
 	string header; // "Thread 3 (Thread 0xb4dff460 (LWP 912) "name"):"
@@ -67,7 +67,7 @@ struct Thread
 
 struct Record
 {
-	int no = 0; // 文件中的序号（从 1 开始）
+	int no = 0; // index in the file (starting at 1)
 	string proc, recorded, firmware, source;
 	bool previous = false;
 	int signo = -1;
@@ -77,36 +77,36 @@ struct Record
 	vector<pair<string, uint64_t>> regs;
 	vector<string> mapLines;
 	vector<MapEnt> maps;
-	vector<Thread> threads; // gdb 调用栈：SSWatchdog 用 thread apply all backtrace，进程的每个线程都有
+	vector<Thread> threads; // gdb backtrace: SSWatchdog uses thread apply all backtrace, so every thread of the process is present
 	bool hasBacktrace = false;
 	bool haveCode = false;
-	int siCode = 0;		 // siginfo->si_code（日志中按无符号数写出，这里还原成有符号）
+	int siCode = 0;		 // siginfo->si_code (written as unsigned in the log, converted back to signed here)
 	int siErrno = 0;
-	long senderPid = -1; // siginfo->si_pid / Sender（新版看门狗对 kill/tgkill/sigqueue 发送的信号记录发送者）
+	long senderPid = -1; // siginfo->si_pid / Sender (the new watchdog records the sender of signals sent by kill/tgkill/sigqueue)
 	long senderUid = -1;
 	string sender;
 	bool gdbFailed = false;	 // "ERROR: unable to run gdb"
-	bool threadStack = false; // Stack Data 是崩溃线程自己的栈（新版看门狗）
-	bool haveStack = false; // Stack Data：SP 和 [stack] 的范围（SSWatchdog 只取主线程的 [stack]）
+	bool threadStack = false; // Stack Data is the crashing thread's own stack (new watchdog)
+	bool haveStack = false; // Stack Data: SP and the range of [stack] (SSWatchdog only takes the main thread's [stack])
 	uint64_t stackSP = 0, stackMin = 0, stackMax = 0;
-	vector<pair<uint64_t, uint64_t>> stackWords; // Stack Data 的内存内容：地址、32 位值
-	string exe;									 // Map Data 中的可执行文件（第一条有路径的映射）
+	vector<pair<uint64_t, uint64_t>> stackWords; // memory content of Stack Data: address, 32-bit value
+	string exe;									 // executable in Map Data (the first mapping with a path)
 	string cxxException;
 	vector<ScanAddr> scan;
-	set<string> mismatchLibs; // 符号表版本不符的库
-	set<string> verifiedLibs; // 符号表与 gdb 结果核对一致的库
-	// 分析结果
-	vector<Frame> bt; // 崩溃线程的调用栈
-	size_t crashFrom = 0; // bt 中 <signal handler called> 之后的第一帧
-	int crashThread = -1; // threads 中崩溃线程的下标
-	string pcFunc, pcWhere, lrFunc, lrWhere; // 寄存器 pc、lr 解析出的函数和位置
-	vector<ScanAddr> hostScan; // 没有 gdb 调用栈时，从 Stack Data 中找出的代码地址（启发式）
-	string codeText;		   // si_code 的含义
-	string faultText;		   // fault_address 的说明（落在哪个映射、读/写/执行）
-	string kind;		  // 原因分类（用于汇总）
+	set<string> mismatchLibs; // libraries whose symbol table version does not match
+	set<string> verifiedLibs; // libraries whose symbol table was checked against the gdb results and matches
+	// analysis results
+	vector<Frame> bt; // backtrace of the crashing thread
+	size_t crashFrom = 0; // first frame in bt after <signal handler called>
+	int crashThread = -1; // index of the crashing thread in threads
+	string pcFunc, pcWhere, lrFunc, lrWhere; // function and location resolved from registers pc, lr
+	vector<ScanAddr> hostScan; // without a gdb backtrace: code addresses found in Stack Data (heuristic)
+	string codeText;		   // meaning of si_code
+	string faultText;		   // description of fault_address (which mapping it falls in, read/write/execute)
+	string kind;		  // cause category (for grouping)
 	string reason, advice;
-	string location, locWhere; // 出错位置：函数名、库+偏移
-	string chain;			   // 出错位置往外的调用链
+	string location, locWhere; // fault location: function name, library+offset
+	string chain;			   // call chain outward from the fault location
 	time_t when = 0;
 	bool inWindow = false;
 };
@@ -146,7 +146,7 @@ string afterColon(const string& line)
 	return c == string::npos ? "" : trim(line.substr(c + 1));
 }
 
-// Markdown 表格单元格：去掉 | 和换行
+// Markdown table cell: remove | and newlines
 string cell(const string& s)
 {
 	string r;
@@ -155,7 +155,7 @@ string cell(const string& s)
 	return r;
 }
 
-// "func(args) const" -> "func"；用于规则匹配
+// "func(args) const" -> "func"; used for rule matching
 string bareName(string f)
 {
 	f = stripVersion(trim(f));
@@ -174,7 +174,7 @@ string bareName(string f)
 	return f;
 }
 
-// 去掉 gdb 帧文本末尾的参数列表 " (a=1, b=2)" 或 " ()"
+// strip the argument list " (a=1, b=2)" or " ()" at the end of a gdb frame text
 string stripArgs(string s)
 {
 	s = trim(s);
@@ -189,13 +189,13 @@ string stripArgs(string s)
 		{
 			if (i > 0 && s[i - 1] == ' ')
 				return trim(s.substr(0, i));
-			return s; // 函数签名本身的括号（gdb 只给了签名、没有参数列表）
+			return s; // parentheses of the function signature itself (gdb gave only the signature, no argument list)
 		}
 	}
 	return s;
 }
 
-// gdb 一帧："#5  0xf709bb88 in fgets () from /lib/.../libc.so.6"、"#7  <signal handler called>"、
+// one gdb frame: "#5  0xf709bb88 in fgets () from /lib/.../libc.so.6", "#7  <signal handler called>",
 // "#0  func (a=1) at file.c:12"
 bool parseFrame(const string& line, Frame& f)
 {
@@ -241,7 +241,7 @@ bool parseFrame(const string& line, Frame& f)
 	return true;
 }
 
-// 栈扫描行："#09 0xf6c1259c  /lib/arm-linux-gnueabihf/libdbus-1.so.3.19.11 + 0x1959c   <== throw/abort site"
+// stack scan line:"#09 0xf6c1259c  /lib/arm-linux-gnueabihf/libdbus-1.so.3.19.11 + 0x1959c   <== throw/abort site"
 bool parseScan(const string& line, ScanAddr& a)
 {
 	string t = trim(line);
@@ -262,7 +262,7 @@ bool parseScan(const string& line, ScanAddr& a)
 	return true;
 }
 
-// gdb 的输出：线程标题 "Thread 2 (Thread 0xb4dff460 (LWP 912) "name"):" 或 "Thread 1 (process 2957):"，后面是帧
+// gdb output: thread header "Thread 2 (Thread 0xb4dff460 (LWP 912) "name"):" or "Thread 1 (process 2957):", followed by frames
 void parseBacktrace(const vector<string>& lines, Record& r)
 {
 	for (const auto& t : lines)
@@ -297,11 +297,11 @@ vector<Record> parseLog(istream& in)
 	Record cur;
 	bool have = false;
 	string section;
-	vector<string> btLines; // Backtrace 小节（续行已拼接）
+	vector<string> btLines; // Backtrace section (continuation lines already joined)
 	size_t btPrevLen = 0;
 	auto flush = [&]() {
 		if (!btLines.empty())
-			parseBacktrace(btLines, cur); // gdb 没有运行完（popen 失败时没有 Backtrace end）
+			parseBacktrace(btLines, cur); // gdb did not finish (no Backtrace end when popen fails)
 		btLines.clear();
 		if (have && (cur.signo >= 0 || !cur.proc.empty() || cur.hasBacktrace))
 		{
@@ -326,7 +326,7 @@ vector<Record> parseLog(istream& in)
 		}
 		if (startsWith(t, "Exception Information for process:"))
 		{
-			// 没有分隔行的文件（单个 ex_*.txt）也能解析
+			// files without delimiter lines (a single ex_*.txt) can be parsed too
 			if (have && (cur.signo >= 0 || !cur.proc.empty()))
 				flush();
 			have = true;
@@ -344,7 +344,7 @@ vector<Record> parseLog(istream& in)
 		if (!have)
 			continue;
 
-		// 小节标题
+		// section headers
 		if (t == "Signal Data" || t == "Register Context" || t == "Stack Data" || t == "Map Data" ||
 			t == "Context Data" || t == "Exception / Abort Location")
 		{
@@ -401,8 +401,8 @@ vector<Record> parseLog(istream& in)
 		}
 		if (section == "Signal Data")
 		{
-			// 文字说明由 getSignalCodeString() 给出，它按 si_code 分支、没有区分信号，
-			// SIGSEGV/SIGBUS/SIGFPE 的说明常常是错的；以 si_code 数值为准（signalCodeText）
+			// The text comes from getSignalCodeString(), which branches on si_code without looking at the signal,
+			// so the text for SIGSEGV/SIGBUS/SIGFPE is often wrong; the si_code value is authoritative (signalCodeText)
 			if (startsWith(t, "siginfo->si_code:"))
 			{
 				cur.siCode = (int)(int32_t)(uint32_t)stoull("0" + afterColon(t));
@@ -482,8 +482,8 @@ vector<Record> parseLog(istream& in)
 		}
 		if (section == "Backtrace")
 		{
-			// SSWatchdog 用 128 字节的缓冲区 fgets 读 gdb 的输出、每块写成一行：长的帧（C++ 函数签名）
-			// 被拆成多行，正好 127 个字符的行后面是它的续行
+			// SSWatchdog reads the gdb output with fgets into a 128-byte buffer and writes each chunk as a line: long frames
+			// (C++ function signatures) are split into several lines; a line of exactly 127 characters is followed by its continuation
 			if (t == "ERROR: unable to run gdb")
 			{
 				cur.gdbFailed = true;
@@ -546,7 +546,7 @@ string signalText(int s)
 	return n.empty() ? to_string(s) : n;
 }
 
-// glibc、C++ 运行库、看门狗等不属于业务代码的库：出错位置跳过它们
+// glibc, the C++ runtime, the watchdog and other libraries that are not application code: the fault location skips them
 bool systemLib(const string& path)
 {
 	string b = baseName(path);
@@ -576,7 +576,7 @@ class Resolver
 		return best;
 	}
 
-	// 解析一个地址；ret 为 true 表示是返回地址（查函数时用 ip-1，避免落到下一个函数）
+	// resolve one address; ret true means it is a return address (look up ip-1 so it does not fall into the next function)
 	void resolve(uint64_t ip, bool ret, string& lib, string& where, string& func, uint64_t* funcOff = nullptr)
 	{
 		lib.clear();
@@ -608,9 +608,9 @@ class Resolver
 	const Record& rec_;
 };
 
-// 崩溃线程：有 <signal handler called> 的那个，否则第一个
-// 崩溃线程：LWP 等于记录中的 Thread ID 的线程（SSWatchdog 在崩溃线程中运行信号处理函数），
-// 其次是有 <signal handler called> 的线程，否则第一个
+// crashing thread: the one with <signal handler called>, otherwise the first
+// crashing thread: the thread whose LWP equals the Thread ID of the record (SSWatchdog runs the signal handler in the crashing thread),
+// next the thread with <signal handler called>, otherwise the first
 void pickThread(Record& r)
 {
 	r.crashThread = -1;
@@ -637,7 +637,7 @@ void pickThread(Record& r)
 		}
 }
 
-// 两个函数名是否指同一个函数：忽略参数、glibc 内部别名前缀（__GI_、__libc_、_IO_）和开头的下划线
+// whether two function names refer to the same function: ignore arguments, glibc internal alias prefixes (__GI_, __libc_, _IO_) and leading underscores
 bool sameFunc(const string& a, const string& b)
 {
 	auto norm = [](string n) {
@@ -664,7 +664,7 @@ bool findReg(const Record& r, const vector<string>& names, uint64_t& v)
 	return false;
 }
 
-// 解析一个线程的帧（库、位置、符号表函数名）
+// resolve the frames of one thread (library, location, symbol table function name)
 void resolveFrames(vector<Frame>& frames, Resolver& res)
 {
 	for (size_t i = 0; i < frames.size(); i++)
@@ -674,7 +674,7 @@ void resolveFrames(vector<Frame>& frames, Resolver& res)
 			continue;
 		if (f.hasIp)
 		{
-			// 最内层一帧和紧跟在信号处理之后的一帧是出错时的 PC，其余是返回地址
+			// the innermost frame and the frame right after the signal handler are the PC at the fault, the rest are return addresses
 			bool ret = !(i == 0 || (i > 0 && frames[i - 1].signalMark));
 			res.resolve(f.ip, ret, f.lib, f.where, f.symName);
 		}
@@ -710,8 +710,9 @@ void resolveRecord(Record& r, const string& symfs, set<string>& unreadable, set<
 	for (auto& th : r.threads)
 		resolveFrames(th.frames, res);
 	resolveFrames(r.bt, res);
-	// 版本核对：gdb 在板子上用动态符号表解析出了名字（可信）的帧，符号表解析的名字应与之相同；
-	// 不同说明符号表与板子上的这个库不是同一次编译，该库的符号表结果全部不用。所有线程的帧都参与核对
+	// Version check: for frames that gdb resolved on the board with the dynamic symbol table (trusted), the name from the
+	// symbol table must be the same; a difference means the symbol table and this library on the board are not from the same
+	// build, and all symbol table results for that library are dropped. Frames of all threads take part in the check
 	map<string, int> agree, disagree;
 	for (const auto& th : r.threads)
 		for (const auto& f : th.frames)
@@ -743,24 +744,24 @@ void resolveRecord(Record& r, const string& symfs, set<string>& unreadable, set<
 		res.resolve(a.ip, true, lib, where, a.func);
 		usable(a.lib, a.func);
 	}
-	// 寄存器：pc 是出错的指令，lr 是（叶子函数的）返回地址
+	// registers: pc is the faulting instruction, lr is the return address (of a leaf function)
 	uint64_t v;
 	if (findReg(r, {"arm_pc", "pc"}, v))
 	{
 		res.resolve(v, false, lib, r.pcWhere, r.pcFunc);
 		usable(lib, r.pcFunc);
 		if (!startsWith(lib, "/"))
-			r.pcWhere = lib.empty() ? "没有映射" : lib, r.pcFunc.clear();
+			r.pcWhere = lib.empty() ? "not mapped" : lib, r.pcFunc.clear();
 	}
 	if (findReg(r, {"arm_lr", "lr", "x30"}, v))
 	{
 		res.resolve(v, true, lib, r.lrWhere, r.lrFunc);
 		usable(lib, r.lrFunc);
 		if (!startsWith(lib, "/"))
-			r.lrWhere = "不是代码地址", r.lrFunc.clear();
+			r.lrWhere = "not a code address", r.lrFunc.clear();
 	}
-	// 没有 gdb 调用栈、看门狗也没有扫描（只有 SIGABRT 才扫描）时，自己扫描 Stack Data：
-	// 值落在可执行映射里、并能解析到函数的当作返回地址（启发式）
+	// With no gdb backtrace and no watchdog scan (it only scans for SIGABRT), scan Stack Data ourselves:
+	// values that fall in an executable mapping and resolve to a function are taken as return addresses (heuristic)
 	size_t crashFrames = r.bt.size() > r.crashFrom ? r.bt.size() - r.crashFrom : 0;
 	if (crashFrames < 3 && r.scan.empty())
 	{
@@ -779,13 +780,13 @@ void resolveRecord(Record& r, const string& symfs, set<string>& unreadable, set<
 			res.resolve(w.second, true, a.lib, where, a.func, &foff);
 			usable(a.lib, a.func);
 			if (a.func.empty() && symfs.empty() == false)
-				continue; // 有符号表但解析不到函数：多半是数据，不是返回地址
-			// 可执行映射里还有 .rodata：落在最后一个函数（_fini）之后或离函数入口很远的是数据
+				continue; // symbol table present but no function found: most likely data, not a return address
+			// executable mappings also contain .rodata: values after the last function (_fini) or far from a function entry are data
 			string bn = bareName(a.func);
 			if (bn == "_fini" || bn == "_init" || foff > 0x8000)
 				continue;
 			a.off = (w.second & ~1ULL) - m->start + m->pgoff;
-			a.mark = hex(w.first); // 栈上的位置
+			a.mark = hex(w.first); // location on the stack
 			string key = a.func.empty() ? where : a.func;
 			if (key == last)
 				continue;
@@ -817,28 +818,28 @@ string frameName(const Frame& f)
 	return "?";
 }
 
-// si_code 的含义（SSWatchdog 写出的文字说明不可靠，见 parseLog）
+// meaning of si_code (the text written by SSWatchdog is not reliable, see parseLog)
 string signalCodeText(int signo, int code)
 {
 	switch (code)
 	{
-	case 0: return "SI_USER：由 kill() 发送（其他进程或本进程）";
-	case 0x80: return "SI_KERNEL：由内核发送";
-	case -1: return "SI_QUEUE：由 sigqueue() 发送";
-	case -2: return "SI_TIMER：POSIX 定时器到期";
-	case -3: return "SI_MESGQ：消息队列";
-	case -4: return "SI_ASYNCIO：异步 IO 完成";
-	case -6: return "SI_TKILL：由 tkill()/tgkill() 发送（本进程的 raise()、abort()、pthread_kill()，或其他进程）";
+	case 0: return "SI_USER: sent by kill() (another process or this process)";
+	case 0x80: return "SI_KERNEL: sent by the kernel";
+	case -1: return "SI_QUEUE: sent by sigqueue()";
+	case -2: return "SI_TIMER: POSIX timer expired";
+	case -3: return "SI_MESGQ: message queue";
+	case -4: return "SI_ASYNCIO: asynchronous IO completed";
+	case -6: return "SI_TKILL: sent by tkill()/tgkill() (raise(), abort(), pthread_kill() of this process, or another process)";
 	default: break;
 	}
 	static const map<int, vector<const char*>> codes = {
-		{11, {"SEGV_MAPERR：地址没有映射", "SEGV_ACCERR：地址有映射但没有访问权限"}},
-		{7, {"BUS_ADRALN：地址未对齐", "BUS_ADRERR：物理地址不存在", "BUS_OBJERR：对象相关的硬件错误（如映射的文件被截断）"}},
-		{8, {"FPE_INTDIV：整数除以零", "FPE_INTOVF：整数溢出", "FPE_FLTDIV：浮点除以零", "FPE_FLTOVF：浮点上溢",
-			 "FPE_FLTUND：浮点下溢", "FPE_FLTRES：浮点结果不精确", "FPE_FLTINV：无效的浮点运算", "FPE_FLTSUB：下标越界"}},
-		{4, {"ILL_ILLOPC：非法操作码", "ILL_ILLOPN：非法操作数", "ILL_ILLADR：非法寻址方式", "ILL_ILLTRP：非法陷阱",
-			 "ILL_PRVOPC：特权操作码", "ILL_PRVREG：特权寄存器", "ILL_COPROC：协处理器错误", "ILL_BADSTK：内部栈错误"}},
-		{5, {"TRAP_BRKPT：断点", "TRAP_TRACE：单步跟踪"}},
+		{11, {"SEGV_MAPERR: address not mapped", "SEGV_ACCERR: address mapped but no access permission"}},
+		{7, {"BUS_ADRALN: misaligned address", "BUS_ADRERR: physical address does not exist", "BUS_OBJERR: object-specific hardware error (e.g. the mapped file was truncated)"}},
+		{8, {"FPE_INTDIV: integer divide by zero", "FPE_INTOVF: integer overflow", "FPE_FLTDIV: floating-point divide by zero", "FPE_FLTOVF: floating-point overflow",
+			 "FPE_FLTUND: floating-point underflow", "FPE_FLTRES: floating-point inexact result", "FPE_FLTINV: invalid floating-point operation", "FPE_FLTSUB: subscript out of range"}},
+		{4, {"ILL_ILLOPC: illegal opcode", "ILL_ILLOPN: illegal operand", "ILL_ILLADR: illegal addressing mode", "ILL_ILLTRP: illegal trap",
+			 "ILL_PRVOPC: privileged opcode", "ILL_PRVREG: privileged register", "ILL_COPROC: coprocessor error", "ILL_BADSTK: internal stack error"}},
+		{5, {"TRAP_BRKPT: breakpoint", "TRAP_TRACE: trace trap"}},
 	};
 	auto it = codes.find(signo);
 	if (it != codes.end() && code >= 1 && code <= (int)it->second.size())
@@ -846,12 +847,12 @@ string signalCodeText(int signo, int code)
 	return "si_code " + to_string(code);
 }
 
-// fault_address 落在哪里：Map Data 中的映射、主线程栈 [stack] 下方、线程栈保护页（---p 匿名映射）。
-// ARM：trap_no 0xe 是数据/指令中止，error_code 是 FSR，bit 11（WnR）为 1 表示写
-// si_code 的简称（"SI_TKILL：..." -> "SI_TKILL"）
+// where fault_address falls: a mapping in Map Data, below the main thread stack [stack], a thread stack guard page (---p anonymous mapping).
+// ARM: trap_no 0xe is a data/prefetch abort, error_code is the FSR, bit 11 (WnR) set means write
+// short name of si_code ("SI_TKILL: ..." -> "SI_TKILL")
 string codeName(const string& text)
 {
-	size_t p = text.find("：");
+	size_t p = text.find(": ");
 	return p == string::npos ? text : text.substr(0, p);
 }
 
@@ -860,11 +861,11 @@ string faultAnalysis(const Record& r, uint64_t fa, string& cat)
 	uint64_t pc = 0, trap = 0, err = 0;
 	bool havePc = findReg(r, {"arm_pc", "pc"}, pc);
 	bool haveTrap = findReg(r, {"trap_no"}, trap) && findReg(r, {"error_code"}, err);
-	string access = "访问";
+	string access = "Access";
 	if (havePc && (pc & ~1ULL) == (fa & ~1ULL))
-		access = "执行";
+		access = "Execute";
 	else if (haveTrap && trap == 0xe)
-		access = (err & 0x800) ? "写" : "读";
+		access = (err & 0x800) ? "Write" : "Read";
 
 	const MapEnt* m = nullptr;
 	for (const auto& e : r.maps)
@@ -874,11 +875,11 @@ string faultAnalysis(const Record& r, uint64_t fa, string& cat)
 	if (fa < 0x1000)
 	{
 		cat = "null";
-		where = "空指针附近（地址 < 0x1000，没有映射）";
+		where = "near a null pointer (address < 0x1000, not mapped)";
 	}
 	else if (!m)
 	{
-		// 主线程栈：[stack] 下方紧挨着的未映射区
+		// main thread stack: the unmapped area right below [stack]
 		const MapEnt* stack = nullptr;
 		for (const auto& e : r.maps)
 			if (e.path == "[stack]")
@@ -886,41 +887,41 @@ string faultAnalysis(const Record& r, uint64_t fa, string& cat)
 		if (stack && fa < stack->start && stack->start - fa <= 1024 * 1024)
 		{
 			cat = "stack";
-			where = "主线程栈 [stack]（" + hex(stack->start) + " 起）下方 " + to_string((stack->start - fa) / 1024) +
-					" KB，没有映射：栈用完了";
+			where = to_string((stack->start - fa) / 1024) + " KB below the main thread stack [stack] (starting at " +
+					hex(stack->start) + "), not mapped: the stack is exhausted";
 		}
 		else
 		{
 			cat = "unmapped";
-			where = "没有任何映射（野指针、已释放后被 munmap 的内存，或越界很远）";
+			where = "not in any mapping (wild pointer, memory freed and then munmapped, or far out of bounds)";
 		}
 	}
 	else if (m->perms.compare(0, 3, "---") == 0 && (m->path.empty()))
 	{
 		cat = "guard";
-		where = "线程栈的保护页（" + hex(m->start) + "-" + hex(m->end) + "，---p）：线程栈用完了";
+		where = "thread stack guard page (" + hex(m->start) + "-" + hex(m->end) + ", ---p): the thread stack is exhausted";
 	}
 	else
 	{
-		string name = m->path.empty() ? "匿名映射" : m->path;
-		where = name + "（" + m->perms + "，" + hex(m->start) + "-" + hex(m->end) + "）";
-		if (access == "写" && m->perms.size() > 1 && m->perms[1] != 'w')
+		string name = m->path.empty() ? "anonymous mapping" : m->path;
+		where = name + " (" + m->perms + ", " + hex(m->start) + "-" + hex(m->end) + ")";
+		if (access == "Write" && m->perms.size() > 1 && m->perms[1] != 'w')
 		{
 			cat = "rowrite";
-			where += "，该映射只读：写只读内存（字符串常量、const 数据或代码段）";
+			where += ", the mapping is read-only: write to read-only memory (string literal, const data or code segment)";
 		}
-		else if (access == "执行" && m->perms.size() > 2 && m->perms[2] != 'x')
+		else if (access == "Execute" && m->perms.size() > 2 && m->perms[2] != 'x')
 		{
 			cat = "noexec";
-			where += "，该映射不可执行：跳到了数据区";
+			where += ", the mapping is not executable: jumped into a data area";
 		}
 		else
 			cat = "mapped";
 	}
-	return access + "地址 " + hex(fa) + "：" + where;
+	return access + " address " + hex(fa) + ": " + where;
 }
 
-// 原因判断和出错位置
+// cause and fault location
 void diagnose(Record& r)
 {
 	if (r.haveCode)
@@ -932,7 +933,7 @@ void diagnose(Record& r)
 		if (r.bt[i].gdbFunc != r.bt[i].func)
 			names.push_back(bareName(r.bt[i].gdbFunc));
 	}
-	// 没有 gdb 调用栈时，用栈扫描（看门狗的或 Stack Data 的）找到的函数判断原因（启发式）
+	// without a gdb backtrace, determine the cause from the functions found by the stack scan (the watchdog's or of Stack Data) (heuristic)
 	const vector<ScanAddr>& heur = r.scan.empty() ? r.hostScan : r.scan;
 	if (r.bt.size() <= r.crashFrom)
 		for (const auto& a : heur)
@@ -946,7 +947,7 @@ void diagnose(Record& r)
 		return false;
 	};
 
-	// 出错位置：崩溃栈中第一个业务代码帧
+	// fault location: the first application code frame in the crash backtrace
 	const Frame* loc = nullptr;
 	size_t locIdx = 0;
 	for (size_t i = r.crashFrom; i < r.bt.size(); i++)
@@ -966,11 +967,11 @@ void diagnose(Record& r)
 		r.locWhere = loc->where;
 		if (r.location == "?")
 		{
-			// 静态函数（板子上没有它的符号，符号表又不可用）：用调用它的函数说明位置
+			// static function (no symbol on the board and no usable symbol table): describe the location by its caller
 			for (size_t i = locIdx + 1; i < r.bt.size(); i++)
 				if (frameName(r.bt[i]) != "?" && !r.bt[i].signalMark)
 				{
-					r.location = bareName(frameName(r.bt[i])) + " 调用的函数";
+					r.location = "function called by " + bareName(frameName(r.bt[i]));
 					break;
 				}
 		}
@@ -992,8 +993,8 @@ void diagnose(Record& r)
 	}
 	else
 	{
-		// 没有 gdb 调用栈（gdb 没能运行）：依次用 pc、lr 所在的业务代码，看门狗栈扫描标出的
-		// throw/abort site（只有 SIGABRT 才扫描），再是从 Stack Data 自己扫描到的地址
+		// no gdb backtrace (gdb could not run): use in order the application code at pc, at lr, the throw/abort site
+		// marked by the watchdog stack scan (only for SIGABRT), then the addresses we found by scanning Stack Data
 		uint64_t pc = 0, lr = 0;
 		findReg(r, {"arm_pc", "pc"}, pc);
 		findReg(r, {"arm_lr", "lr", "x30"}, lr);
@@ -1007,12 +1008,12 @@ void diagnose(Record& r)
 		if (!r.pcWhere.empty() && startsWith(pcLib, "/") && !systemLib(pcLib))
 		{
 			r.location = r.pcFunc.empty() ? "?" : pretty(bareName(r.pcFunc), 100);
-			r.locWhere = r.pcWhere + "，由 pc 定位";
+			r.locWhere = r.pcWhere + ", located by pc";
 		}
 		else if (!r.lrWhere.empty() && startsWith(lrLib, "/") && !systemLib(lrLib))
 		{
 			r.location = r.lrFunc.empty() ? "?" : pretty(bareName(r.lrFunc), 100);
-			r.locWhere = r.lrWhere + "，由 lr 定位，pc 在系统库" + (r.pcFunc.empty() ? string() : " " + bareName(r.pcFunc)) + " 中";
+			r.locWhere = r.lrWhere + ", located by lr, pc is in a system library" + (r.pcFunc.empty() ? string() : " (" + bareName(r.pcFunc) + ")");
 		}
 		else
 		{
@@ -1026,10 +1027,10 @@ void diagnose(Record& r)
 			for (const auto& a : r.scan)
 				if (!hit && !systemLib(a.lib))
 					hit = &a;
-			const char* how = "看门狗栈扫描，启发式";
+			const char* how = "watchdog stack scan, heuristic";
 			if (!hit)
 			{
-				how = "栈数据扫描，启发式";
+				how = "stack data scan, heuristic";
 				for (const auto& a : r.hostScan)
 					if (!systemLib(a.lib))
 					{
@@ -1040,14 +1041,14 @@ void diagnose(Record& r)
 			if (hit)
 			{
 				r.location = hit->func.empty() ? "?" : pretty(bareName(hit->func), 100);
-				r.locWhere = baseName(hit->lib) + "+" + hex(hit->off) + "，" + how;
+				r.locWhere = baseName(hit->lib) + "+" + hex(hit->off) + ", " + how;
 			}
 		}
 	}
 	if (r.bt.size() <= r.crashFrom)
 	{
-		// 栈扫描中 glibc 检查函数（__sprintf_chk、__assert_fail……）外面的第一个业务函数就是调用它的地方，
-		// 比“第一个业务代码地址”可靠（栈上残留的旧返回地址多在更靠近 SP 的位置）
+		// in the stack scan, the first application function outside a glibc check function (__sprintf_chk, __assert_fail...) is its caller,
+		// which is more reliable than "the first application code address" (stale return addresses left on the stack are mostly closer to SP)
 		for (size_t i = 0; i < heur.size(); i++)
 		{
 			string bn = bareName(heur[i].func);
@@ -1059,12 +1060,12 @@ void diagnose(Record& r)
 				if (!systemLib(heur[j].lib))
 				{
 					r.location = heur[j].func.empty() ? "?" : pretty(bareName(heur[j].func), 100);
-					r.locWhere = baseName(heur[j].lib) + "+" + hex(heur[j].off) + "，栈扫描中 " + bn + " 的调用者（启发式）";
+					r.locWhere = baseName(heur[j].lib) + "+" + hex(heur[j].off) + ", caller of " + bn + " in the stack scan (heuristic)";
 					break;
 				}
 		}
 	}
-	string at = r.location.empty() || r.location == "?" ? "" : "（" + bareName(r.location) + "）";
+	string at = r.location.empty() || r.location == "?" ? "" : " (" + bareName(r.location) + ")";
 
 	string chk;
 	for (const auto& n : names)
@@ -1076,57 +1077,57 @@ void diagnose(Record& r)
 
 	if (!r.cxxException.empty())
 	{
-		r.kind = "未捕获的 C++ 异常";
-		r.reason = "未捕获的 C++ 异常 " + r.cxxException + "，std::terminate() 调用 abort() 结束进程";
-		r.advice = "在出错位置" + at + "或其调用者中捕获该异常，或检查抛出它的条件（如 std::out_of_range、std::bad_alloc）";
+		r.kind = "Uncaught C++ exception";
+		r.reason = "Uncaught C++ exception " + r.cxxException + ", std::terminate() called abort() to end the process";
+		r.advice = "Catch the exception at the fault location" + at + " or in its callers, or check the condition that throws it (e.g. std::out_of_range, std::bad_alloc)";
 	}
 	else if (has("__stack_chk_fail"))
 	{
-		r.kind = "栈溢出保护";
-		r.reason = "栈保护检测到函数返回前栈上数据被改写（stack smashing detected）：栈上数组越界写";
-		r.advice = "检查出错位置" + at + "中栈上数组、结构体的写入长度（strcpy/sprintf/memcpy/循环下标）";
+		r.kind = "Stack protector";
+		r.reason = "The stack protector found stack data overwritten before the function returned (stack smashing detected): out-of-bounds write to an array on the stack";
+		r.advice = "Check the write lengths of arrays and structs on the stack at the fault location" + at + " (strcpy/sprintf/memcpy/loop indexes)";
 	}
 	else if (has("__fortify_fail") || has("__chk_fail") || has("__fortify_fail_abort"))
 	{
-		r.kind = "缓冲区溢出（FORTIFY）";
-		string fn = chk.empty() ? "字符串/内存函数" : chk + "()";
-		r.reason = "glibc 的 _FORTIFY_SOURCE 检查发现 " + fn + " 要写入的长度超过了目标缓冲区，主动调用 abort()";
+		r.kind = "Buffer overflow (FORTIFY)";
+		string fn = chk.empty() ? "a string/memory function" : chk + "()";
+		r.reason = "The glibc _FORTIFY_SOURCE check found that " + fn + " would write more than the destination buffer holds, and called abort()";
 		if (chk == "sprintf" || chk == "vsprintf")
-			r.reason += "：格式化后的字符串比目标缓冲区长";
+			r.reason += ": the formatted string is longer than the destination buffer";
 		else if (chk == "snprintf" || chk == "vsnprintf")
-			r.reason += "：传给 snprintf 的长度参数大于缓冲区的实际大小";
-		r.advice = "检查出错位置" + at + "中 " + fn + " 的目标缓冲区大小和写入内容的最大长度；" +
+			r.reason += ": the length argument passed to snprintf is larger than the real size of the buffer";
+		r.advice = "Check the destination buffer size of " + fn + " at the fault location" + at + " and the maximum length of what is written; " +
 				   (chk == "sprintf" || chk == "vsprintf" || chk == "strcpy" || chk == "strcat"
-						? "改用 snprintf/strncpy 等带长度的函数（长度用 sizeof(目标缓冲区)），或加大缓冲区"
-						: "确认长度参数不超过 sizeof(目标缓冲区)");
+						? "use functions with a length such as snprintf/strncpy (length sizeof(destination buffer)), or enlarge the buffer"
+						: "make sure the length argument is not larger than sizeof(destination buffer)");
 	}
 	else if (has("malloc_printerr") || ((has("__libc_message") || r.signo == 6) &&
 										(hasSub("_int_free") || hasSub("_int_malloc") || hasSub("_int_realloc") ||
 										 has("free") || has("malloc") || has("realloc") || has("cfree"))))
 	{
-		r.kind = "堆内存损坏";
-		r.reason = "glibc 在 malloc/free 中检测到堆内存被破坏（重复释放、越界写或释放后继续使用），主动调用 abort()";
-		r.advice = "检查出错位置" + at + "附近的内存释放和缓冲区越界；检测到损坏的地方往往不是破坏它的地方，可在主机上用 "
-				   "AddressSanitizer 或 valgrind 复现";
+		r.kind = "Heap corruption";
+		r.reason = "glibc detected heap corruption in malloc/free (double free, out-of-bounds write or use after free) and called abort()";
+		r.advice = "Check memory frees and buffer overruns near the fault location" + at + "; the place where corruption is detected is often not where it "
+				   "happened, reproduce it on the host with AddressSanitizer or valgrind";
 	}
 	else if (has("__assert_fail") || has("__assert_fail_base"))
 	{
-		r.kind = "assert 失败";
-		r.reason = "assert 断言失败，调用 abort()";
-		r.advice = "查看出错位置" + at + "中的 assert 条件";
+		r.kind = "assert failed";
+		r.reason = "assert failed, abort() called";
+		r.advice = "Look at the assert condition at the fault location" + at;
 	}
 	else if (has("std::terminate") || has("__cxa_throw") || hasSub("__verbose_terminate_handler") ||
 			 hasSub("__terminate"))
 	{
-		r.kind = "未捕获的 C++ 异常";
-		r.reason = "抛出的 C++ 异常没有被捕获，std::terminate() 调用 abort() 结束进程";
-		r.advice = "在出错位置" + at + "或其调用者中捕获异常";
+		r.kind = "Uncaught C++ exception";
+		r.reason = "A thrown C++ exception was not caught, std::terminate() called abort() to end the process";
+		r.advice = "Catch the exception at the fault location" + at + " or in its callers";
 	}
 	else if (has("__cxa_pure_virtual"))
 	{
-		r.kind = "纯虚函数调用";
-		r.reason = "调用了纯虚函数：对象已经析构，或在构造/析构函数中调用了虚函数";
-		r.advice = "检查出错位置" + at + "使用的对象的生命周期";
+		r.kind = "Pure virtual call";
+		r.reason = "A pure virtual function was called: the object was already destroyed, or a virtual function was called in a constructor/destructor";
+		r.advice = "Check the lifetime of the objects used at the fault location" + at;
 	}
 	else
 	{
@@ -1140,102 +1141,102 @@ void diagnose(Record& r)
 		case 11:
 			if (cat == "null")
 			{
-				r.kind = "空指针访问";
-				r.reason = r.faultText + "：空指针（或空指针加一个小偏移，即通过空指针访问结构体成员）";
-				r.advice = "检查出错位置" + at + "中使用的指针在什么情况下为 NULL";
+				r.kind = "Null pointer access";
+				r.reason = r.faultText + ": null pointer (or null pointer plus a small offset, i.e. a struct member accessed through a null pointer)";
+				r.advice = "Check when the pointers used at the fault location" + at + " can be NULL";
 			}
 			else if (cat == "stack" || cat == "guard")
 			{
-				r.kind = "栈溢出";
-				r.reason = r.faultText + "（无限递归，或栈上的局部数组太大）";
-				r.advice = "检查出错位置" + at + "附近的递归调用和大的局部数组；线程栈太小时加大 pthread_attr_setstacksize";
+				r.kind = "Stack overflow";
+				r.reason = r.faultText + " (infinite recursion, or local arrays on the stack too large)";
+				r.advice = "Check recursive calls and large local arrays near the fault location" + at + "; if the thread stack is too small, increase it with pthread_attr_setstacksize";
 			}
 			else if (cat == "rowrite")
 			{
-				r.kind = "写只读内存";
+				r.kind = "Write to read-only memory";
 				r.reason = r.faultText;
-				r.advice = "检查出错位置" + at + "是否修改了字符串常量（char* p = \"...\"）或 const 数据";
+				r.advice = "Check whether the fault location" + at + " modifies a string literal (char* p = \"...\") or const data";
 			}
-			else if (cat == "noexec" || (r.faultText.compare(0, 6, "执行") == 0))
+			else if (cat == "noexec" || startsWith(r.faultText, "Execute "))
 			{
-				r.kind = "跳转到无效地址";
-				r.reason = r.faultText + "：函数指针、虚函数表或栈上的返回地址被破坏";
-				r.advice = "检查出错位置" + at + "调用的函数指针或对象是否有效（已析构的对象、野指针），以及栈上缓冲区是否越界";
+				r.kind = "Jump to invalid address";
+				r.reason = r.faultText + ": function pointer, vtable or return address on the stack corrupted";
+				r.advice = "Check whether the function pointers or objects called at the fault location" + at + " are valid (destroyed objects, wild pointers), and whether stack buffers overflow";
 			}
 			else
 			{
-				r.kind = "无效内存访问";
-				r.reason = (r.faultText.empty() ? string("访问无效的内存地址") : r.faultText) +
-						   "：野指针、已释放的内存或数组越界";
-				r.advice = "检查出错位置" + at + "中使用的指针和下标";
+				r.kind = "Invalid memory access";
+				r.reason = (r.faultText.empty() ? string("Access to an invalid memory address") : r.faultText) +
+						   ": wild pointer, freed memory or array out of bounds";
+				r.advice = "Check the pointers and indexes used at the fault location" + at;
 			}
 			break;
 		case 7:
-			r.kind = "总线错误";
+			r.kind = "Bus error";
 			if (r.haveCode && r.siCode == 1)
-				r.reason = "总线错误：地址未对齐（" + r.faultText + "）";
+				r.reason = "Bus error: misaligned address (" + r.faultText + ")";
 			else if (r.haveCode && r.siCode == 3)
-				r.reason = "总线错误：访问的映射文件已被截断或底层存储出错（" + r.faultText + "）";
+				r.reason = "Bus error: the accessed mapped file was truncated or the underlying storage failed (" + r.faultText + ")";
 			else
-				r.reason = "总线错误：地址未对齐，或访问了已被截断的映射文件" + (r.faultText.empty() ? string() : "（" + r.faultText + "）");
-			r.advice = "检查出错位置" + at + "中的指针类型转换（未对齐访问）和 mmap 的文件";
+				r.reason = "Bus error: misaligned address, or access to a truncated mapped file" + (r.faultText.empty() ? string() : " (" + r.faultText + ")");
+			r.advice = "Check pointer type casts (misaligned access) and mmapped files at the fault location" + at;
 			break;
 		case 8:
-			r.kind = "算术异常";
-			r.reason = "算术异常（SIGFPE）：" + (r.haveCode ? r.codeText : string("整数除以零或溢出"));
-			r.advice = "检查出错位置" + at + "中的除法和除数的来源";
+			r.kind = "Arithmetic exception";
+			r.reason = "Arithmetic exception (SIGFPE): " + (r.haveCode ? r.codeText : string("integer divide by zero or overflow"));
+			r.advice = "Check the divisions and where the divisors come from at the fault location" + at;
 			break;
 		case 4:
-			r.kind = "非法指令";
-			r.reason = "执行了非法指令（SIGILL）：函数指针或栈被破坏，跳到了数据区；或程序用了 CPU 不支持的指令";
-			r.advice = "检查出错位置" + at + "调用的函数指针和栈上缓冲区";
+			r.kind = "Illegal instruction";
+			r.reason = "An illegal instruction was executed (SIGILL): a corrupted function pointer or stack jumped into a data area; or the program used an instruction the CPU does not support";
+			r.advice = "Check the function pointers called and the stack buffers at the fault location" + at;
 			break;
 		case 6:
 			r.kind = "abort()";
-			r.reason = "进程调用了 abort()" + (r.location.empty() ? string() : "，调用者 " + bareName(r.location));
-			r.advice = "查看出错位置" + at + "为什么调用 abort()";
+			r.reason = "The process called abort()" + (r.location.empty() ? string() : ", caller " + bareName(r.location));
+			r.advice = "Find out why the fault location" + at + " calls abort()";
 			break;
 		case 14:
-			r.kind = "SIGALRM 未处理";
-			r.reason = "alarm()/setitimer() 的定时器到期，进程没有处理 SIGALRM，看门狗的信号处理函数把它当成终止信号";
-			r.advice = "检查进程中谁调用了 alarm()/setitimer()（或 sleep 的实现），给 SIGALRM 安装处理函数或改用其他定时方式";
+			r.kind = "Unhandled SIGALRM";
+			r.reason = "An alarm()/setitimer() timer expired, the process does not handle SIGALRM, and the watchdog signal handler treated it as a termination signal";
+			r.advice = "Check who in the process calls alarm()/setitimer() (or the sleep implementation); install a SIGALRM handler or use another timing method";
 			break;
 		case 10:
 		case 12:
-			r.kind = "SIGUSR 未处理";
-			r.reason = "收到 " + signalText(r.signo) + "，进程没有处理它" + (r.haveCode ? "（" + codeName(r.codeText) + "）" : string());
-			r.advice = "检查谁向该进程发送 " + signalText(r.signo) + "，以及进程是否应该安装处理函数";
+			r.kind = "Unhandled SIGUSR";
+			r.reason = "Received " + signalText(r.signo) + ", which the process does not handle" + (r.haveCode ? " (" + codeName(r.codeText) + ")" : string());
+			r.advice = "Check who sends " + signalText(r.signo) + " to the process, and whether the process should install a handler";
 			break;
 		case 1:
 		case 2:
 		case 3:
 		case 15:
-			r.kind = "被终止";
-			// SSWatchdog 不记录 kill() 发送的 SIGTERM（si_code 0，正常关机/重启），记录下来的 SIGTERM 来自 tgkill 等
-			r.reason = "收到 " + signalText(r.signo) + (r.haveCode ? "（" + codeName(r.codeText) + "）" : string()) +
-					   "：由其他进程或本进程发送的终止信号";
+			r.kind = "Terminated";
+			// SSWatchdog does not record SIGTERM sent by kill() (si_code 0, normal shutdown/restart); a recorded SIGTERM comes from tgkill etc.
+			r.reason = "Received " + signalText(r.signo) + (r.haveCode ? " (" + codeName(r.codeText) + ")" : string()) +
+					   ": termination signal sent by another process or by this process";
 			if (r.signo == 15 && r.haveCode && r.siCode != 0)
-				r.reason += "；看门狗不记录 kill() 发送的 SIGTERM（正常关机），这一次不是 kill() 发出的";
+				r.reason += "; the watchdog does not record SIGTERM sent by kill() (normal shutdown), so this one was not sent by kill()";
 			if (r.senderPid >= 0)
 			{
-				string who = (r.sender.empty() || r.sender == "(exited)" ? string("已退出的进程") : r.sender) + "（PID " +
-							 to_string(r.senderPid) + "）";
-				r.reason += r.senderPid == r.pid ? "；是进程自己发给自己的" : "；发送者是 " + who;
-				r.advice = r.senderPid == r.pid ? "查看进程中谁调用了 raise()/kill(getpid())"
-												: "查看 " + who + " 为什么停止该进程（看门狗重启无响应的进程、升级、关机）";
+				string who = (r.sender.empty() || r.sender == "(exited)" ? string("an exited process") : r.sender) + " (PID " +
+							 to_string(r.senderPid) + ")";
+				r.reason += r.senderPid == r.pid ? "; the process sent it to itself" : "; the sender is " + who;
+				r.advice = r.senderPid == r.pid ? "Find out who in the process calls raise()/kill(getpid())"
+												: "Find out why " + who + " stopped the process (watchdog restarting an unresponsive process, upgrade, shutdown)";
 			}
 			else
-				r.advice = "结合系统日志（ServLog）查看这时谁在停止该进程（看门狗重启无响应的进程、升级、关机）";
+				r.advice = "Use the system log (ServLog) to find out who was stopping the process at that time (watchdog restarting an unresponsive process, upgrade, shutdown)";
 			break;
 		case 31:
-			r.kind = "非法系统调用";
-			r.reason = "SIGSYS：调用了不存在或被禁止的系统调用";
-			r.advice = "检查出错位置" + at + "使用的系统调用";
+			r.kind = "Bad system call";
+			r.reason = "SIGSYS: a nonexistent or forbidden system call was made";
+			r.advice = "Check the system calls used at the fault location" + at;
 			break;
 		default:
-			r.kind = "信号 " + signalText(r.signo);
-			r.reason = "收到信号 " + signalText(r.signo) + (r.sigDesc.empty() ? string() : "（" + r.sigDesc + "）");
-			r.advice = "查看出错位置" + at;
+			r.kind = "Signal " + signalText(r.signo);
+			r.reason = "Received signal " + signalText(r.signo) + (r.sigDesc.empty() ? string() : " (" + r.sigDesc + ")");
+			r.advice = "Look at the fault location" + at;
 			break;
 		}
 	}
@@ -1252,8 +1253,8 @@ string fmtTime(time_t t)
 	return b;
 }
 
-// 进程名：ex_<名字>.txt（看门狗监控的进程退出后，ex_<PID>.txt 被改名为进程名）给出的名字；
-// 只有 PID 时（CGI 等不受监控的进程）用 Map Data 中的可执行文件名，再不行用线程名
+// process name: the name given by ex_<name>.txt (after a process monitored by the watchdog exits, ex_<PID>.txt is renamed to the process name);
+// with only a PID (CGI and other unmonitored processes) use the executable name from Map Data, failing that the thread name
 string procText(const Record& r)
 {
 	if (!r.proc.empty() && !isNumTok(r.proc))
@@ -1274,81 +1275,81 @@ void printDetail(ostream& o, const Record& r, int seq, size_t maxScan)
 {
 	o << "### " << seq << ". " << procText(r);
 	if (r.pid >= 0)
-		o << "（PID " << r.pid << "）";
-	o << " · " << (r.recorded.empty() ? "时间未知" : r.recorded) << " · " << signalText(r.signo);
+		o << " (PID " << r.pid << ")";
+	o << " · " << (r.recorded.empty() ? "time unknown" : r.recorded) << " · " << signalText(r.signo);
 	if (r.inWindow)
-		o << " · 采集期间";
+		o << " · during the capture";
 	o << "\n\n";
-	o << "- **原因**：" << r.reason << "\n";
+	o << "- **Cause**: " << r.reason << "\n";
 	if (!r.location.empty())
-		o << "- **出错位置**：" << r.location << (r.locWhere.empty() ? "" : "（" + r.locWhere + "）") << "\n";
+		o << "- **Fault location**: " << r.location << (r.locWhere.empty() ? "" : " (" + r.locWhere + ")") << "\n";
 	if (!r.chain.empty() && contains(r.chain, "←"))
-		o << "- **调用链**：" << r.chain << "\n";
-	o << "- **建议**：" << r.advice << "\n";
+		o << "- **Call chain**: " << r.chain << "\n";
+	o << "- **Advice**: " << r.advice << "\n";
 	if (isWatchdog(r))
-		o << "- **这是看门狗进程 SSWatchdog 自己的记录**：它的信号处理函数记录后在 10 秒内重启系统\n";
-	o << "- 线程：" << (r.thread.empty() ? "?" : r.thread);
+		o << "- **This is a record of the watchdog process SSWatchdog itself**: its signal handler restarts the system within 10 seconds after recording\n";
+	o << "- Thread: " << (r.thread.empty() ? "?" : r.thread);
 	if (r.tid >= 0)
-		o << "（TID " << r.tid << (r.pid >= 0 && r.tid != r.pid ? "，不是主线程" : "") << "）";
+		o << " (TID " << r.tid << (r.pid >= 0 && r.tid != r.pid ? ", not the main thread" : "") << ")";
 	if (r.ppid >= 0)
-		o << "，父进程 " << r.ppid;
+		o << ", parent process " << r.ppid;
 	if (!r.firmware.empty())
-		o << "，固件 " << r.firmware;
+		o << ", firmware " << r.firmware;
 	o << "\n";
-	o << "- 信号：" << r.signo << " " << signalName(r.signo);
+	o << "- Signal: " << r.signo << " " << signalName(r.signo);
 	if (!r.sigDesc.empty())
-		o << "（" << r.sigDesc << "）";
+		o << " (" << r.sigDesc << ")";
 	if (!r.codeText.empty())
-		o << "，" << r.codeText;
+		o << ", " << r.codeText;
 	else if (!r.codeDesc.empty() && r.codeDesc != "Unknown signal and code")
-		o << "，" << r.codeDesc;
+		o << ", " << r.codeDesc;
 	if (r.siErrno)
-		o << "，si_errno " << r.siErrno;
+		o << ", si_errno " << r.siErrno;
 	if (r.senderPid >= 0)
-		o << "，发送者 " << (r.sender.empty() ? "?" : r.sender) << "（PID " << r.senderPid
-		  << (r.senderUid >= 0 ? "，UID " + to_string(r.senderUid) : string()) << "）";
+		o << ", sender " << (r.sender.empty() ? "?" : r.sender) << " (PID " << r.senderPid
+		  << (r.senderUid >= 0 ? ", UID " + to_string(r.senderUid) : string()) << ")";
 	o << "\n";
 	if (!r.faultText.empty())
-		o << "- 出错地址：" << r.faultText << "\n";
+		o << "- Fault address: " << r.faultText << "\n";
 	bool f1, f2;
 	string pc = regValue(r, {"arm_pc", "pc"}, f1), lr = regValue(r, {"arm_lr", "lr", "x30"}, f2);
 	auto regText = [](const string& v, const string& func, const string& where) {
 		string t = v;
 		if (!func.empty() || !where.empty())
-			t += "（" + (func.empty() ? string("?") : bareName(pretty(func, 80))) + (where.empty() ? "" : "，" + where) + "）";
+			t += " (" + (func.empty() ? string("?") : bareName(pretty(func, 80))) + (where.empty() ? "" : ", " + where) + ")";
 		return t;
 	};
 	if (f1 || f2)
 	{
-		o << "- 寄存器：";
+		o << "- Registers: ";
 		if (f1)
 			o << "pc " << regText(pc, r.pcFunc, r.pcWhere);
 		if (f2)
-			o << (f1 ? "；" : "") << "lr " << regText(lr, r.lrFunc, r.lrWhere);
+			o << (f1 ? "; " : "") << "lr " << regText(lr, r.lrFunc, r.lrWhere);
 		o << "\n";
 	}
 	if (!r.source.empty())
-		o << "- 来源：" << r.source << "\n";
+		o << "- Source: " << r.source << "\n";
 	if (!r.mismatchLibs.empty())
 	{
-		o << "- **符号表版本不符**：";
+		o << "- **Symbol table version mismatch**: ";
 		size_t n = 0;
 		for (const auto& l : r.mismatchLibs)
-			o << (n++ ? "、" : "") << baseName(l);
-		o << " 的符号表解析结果与 gdb 在板子上解析的函数名不一致，不是同一次编译，这些库只显示 gdb 的结果，"
-			 "?? 无法解析；上传固件 "
-		  << (r.firmware.empty() ? "" : r.firmware + " ") << "编译时导出的符号表后重新处理\n";
+			o << (n++ ? ", " : "") << baseName(l);
+		o << ": the symbol table results do not match the function names gdb resolved on the board, so they are not from the same build; "
+			 "for these libraries only the gdb results are shown and ?? cannot be resolved; upload the symbol table exported when firmware "
+		  << (r.firmware.empty() ? "" : r.firmware + " ") << "was built and process again\n";
 	}
 	o << "\n";
 
 	if (!r.bt.empty())
 	{
 		if (r.crashFrom > 0)
-			o << "调用栈（gdb；#0–#" << r.crashFrom - 1
-			  << " 是看门狗记录异常的信号处理函数，已省略；gdb 显示为 ?? 或与之不同、由符号表解析出的函数名标 *）：\n\n";
+			o << "Backtrace (gdb; #0–#" << r.crashFrom - 1
+			  << " are the watchdog signal handler that records the exception, omitted; function names resolved from the symbol table where gdb shows ?? or a different name are marked *):\n\n";
 		else
-			o << "调用栈（gdb；gdb 显示为 ?? 或与之不同、由符号表解析出的函数名标 *）：\n\n";
-		o << "| # | 函数 | 位置（库 + 文件偏移） | 说明 |\n| --- | --- | --- | --- |\n";
+			o << "Backtrace (gdb; function names resolved from the symbol table where gdb shows ?? or a different name are marked *):\n\n";
+		o << "| # | Function | Location (library + file offset) | Note |\n| --- | --- | --- | --- |\n";
 		for (size_t i = r.crashFrom; i < r.bt.size(); i++)
 		{
 			const Frame& f = r.bt[i];
@@ -1357,31 +1358,31 @@ void printDetail(ostream& o, const Record& r, int seq, size_t maxScan)
 			if (f.symfsName && bareName(f.func) != bareName(f.gdbFunc))
 				name += " *";
 			if (!r.locWhere.empty() && f.where == r.locWhere)
-				note = "出错位置";
+				note = "fault location";
 			else if (!f.lib.empty() && systemLib(f.lib))
-				note = "系统库";
+				note = "system library";
 			if (f.symMismatch)
-				note += string(note.empty() ? "" : "；") + "符号表版本不符";
+				note += string(note.empty() ? "" : "; ") + "symbol table version mismatch";
 			else if (f.symfsName && !r.mismatchLibs.empty() && !r.verifiedLibs.count(f.lib))
-				note += string(note.empty() ? "" : "；") + "函数名未能核对";
+				note += string(note.empty() ? "" : "; ") + "function name not verified";
 			string where = f.where.empty() ? (f.lib.empty() ? "" : baseName(f.lib)) : f.where;
 			o << "| " << f.idx << " | " << cell(name) << " | " << cell(where) << " | " << note << " |\n";
 		}
 		o << "\n";
 	}
 	else if (r.gdbFailed)
-		o << "没有 gdb 调用栈（看门狗无法启动 gdb），出错位置由寄存器和栈数据推断。\n\n";
+		o << "No gdb backtrace (the watchdog could not start gdb); the fault location is inferred from the registers and stack data.\n\n";
 	else if (r.hasBacktrace)
-		o << "没有 gdb 调用栈（gdb 没能在板子上运行，或附加进程失败），出错位置由寄存器和栈数据推断。\n\n";
+		o << "No gdb backtrace (gdb could not run on the board, or attaching to the process failed); the fault location is inferred from the registers and stack data.\n\n";
 	else
-		o << "记录中没有 Backtrace 小节（看门狗没能启动 gdb），出错位置由寄存器和栈数据推断。\n\n";
-	// 栈扫描：没有 gdb 调用栈或调用栈太短时才有参考价值
+		o << "The record has no Backtrace section (the watchdog could not start gdb); the fault location is inferred from the registers and stack data.\n\n";
+	// stack scan: only useful when there is no gdb backtrace or it is too short
 	size_t crashFrames = r.bt.size() > r.crashFrom ? r.bt.size() - r.crashFrom : 0;
 	if (!r.hostScan.empty())
 	{
-		o << "Stack Data 中指向代码的值（从 SP 往上，启发式：可能混有已返回函数留下的旧数据；没有 gdb 的函数名可与符号表核对，"
-			 "符号表须与固件同一次编译）：\n\n";
-		o << "| # | 函数 | 位置（库 + 文件偏移） | 栈上的地址 |\n| --- | --- | --- | --- |\n";
+		o << "Values in Stack Data that point to code (from SP upward, heuristic: may include stale data left by functions that already returned; "
+			 "there are no gdb function names to check the symbol table against, so the symbol table must be from the same build as the firmware):\n\n";
+		o << "| # | Function | Location (library + file offset) | Address on the stack |\n| --- | --- | --- | --- |\n";
 		for (size_t i = 0; i < r.hostScan.size() && i < maxScan; i++)
 		{
 			const auto& a = r.hostScan[i];
@@ -1391,11 +1392,11 @@ void printDetail(ostream& o, const Record& r, int seq, size_t maxScan)
 		o << "\n";
 	}
 	else if (crashFrames < 3 && r.scan.empty() && r.haveStack && r.stackWords.empty())
-		o << "没有栈数据：旧版看门狗只转储主线程的 [stack]，崩溃发生在其他线程时这里是空的。\n\n";
+		o << "No stack data: the old watchdog only dumps the main thread's [stack], so this is empty when the crash happened in another thread.\n\n";
 	if (!r.scan.empty() && crashFrames < 3)
 	{
-		o << "栈上找到的返回地址（启发式扫描，可能混有已返回函数留下的旧数据，仅供参考）：\n\n";
-		o << "| # | 函数 | 位置（库 + 文件偏移） | 说明 |\n| --- | --- | --- | --- |\n";
+		o << "Return addresses found on the stack (heuristic scan, may include stale data left by functions that already returned, for reference only):\n\n";
+		o << "| # | Function | Location (library + file offset) | Note |\n| --- | --- | --- | --- |\n";
 		for (size_t i = 0; i < r.scan.size() && i < maxScan; i++)
 		{
 			const auto& a = r.scan[i];
@@ -1405,13 +1406,13 @@ void printDetail(ostream& o, const Record& r, int seq, size_t maxScan)
 		o << "\n";
 	}
 	else if (!r.scan.empty())
-		o << "（记录中另有 " << r.scan.size() << " 个栈扫描得到的返回地址，是启发式结果，gdb 调用栈完整时不再列出）\n\n";
+		o << "(The record also has " << r.scan.size() << " return addresses from the stack scan; they are heuristic results and are not listed when the gdb backtrace is complete)\n\n";
 
-	// 其他线程（gdb thread apply all backtrace）：崩溃时各线程停在哪里，用于判断是否与其他线程有关
+	// other threads (gdb thread apply all backtrace): where each thread was at the crash, to judge whether other threads are involved
 	if (r.threads.size() > 1)
 	{
-		o << "其他线程（" << r.threads.size() - 1 << " 个，崩溃时停在哪里）：\n\n";
-		o << "| LWP | 线程 | 最内层 | 第一个业务函数 |\n| --- | --- | --- | --- |\n";
+		o << "Other threads (" << r.threads.size() - 1 << ", where they were at the crash):\n\n";
+		o << "| LWP | Thread | Innermost | First application function |\n| --- | --- | --- | --- |\n";
 		size_t n = 0;
 		for (size_t i = 0; i < r.threads.size(); i++)
 		{
@@ -1419,7 +1420,7 @@ void printDetail(ostream& o, const Record& r, int seq, size_t maxScan)
 				continue;
 			if (++n > 40)
 			{
-				o << "| … | 另有 " << r.threads.size() - 1 - 40 << " 个线程 | | |\n";
+				o << "| ... | " << r.threads.size() - 1 - 40 << " more threads | | |\n";
 				break;
 			}
 			const Thread& th = r.threads[i];
@@ -1448,7 +1449,7 @@ int exceptReport(const Options& opt)
 	ifstream in(opt.exceptLog);
 	if (!in)
 	{
-		cerr << "无法打开异常日志: " << opt.exceptLog << "\n";
+		cerr << "Cannot open the exception log: " << opt.exceptLog << "\n";
 		return 1;
 	}
 	vector<Record> recs = parseLog(in);
@@ -1461,7 +1462,7 @@ int exceptReport(const Options& opt)
 	{
 		struct stat ds;
 		haveSyms = stat(symfs.c_str(), &ds) == 0 && S_ISDIR(ds.st_mode);
-		// 空目录（perf-web 没有上传符号表时传的）等于没有符号表
+		// an empty directory (passed by perf-web when no symbol table was uploaded) means no symbol table
 		if (haveSyms)
 		{
 			string probe = symfs + "/usr";
@@ -1480,7 +1481,7 @@ int exceptReport(const Options& opt)
 		r.inWindow = since && r.when && r.when >= since && (!until || r.when <= until + 60);
 	}
 
-	// 新的在前
+	// newest first
 	vector<Record*> order;
 	for (auto& r : recs)
 		order.push_back(&r);
@@ -1491,10 +1492,10 @@ int exceptReport(const Options& opt)
 	});
 
 	ostream& o = cout;
-	o << "# 异常报告\n\n";
-	o << "| 项目 | 内容 |\n| --- | --- |\n";
-	o << "| 文件 | " << cell(baseName(opt.exceptLog)) << "（" << (fsize + 1023) / 1024 << " KB），控制器的 "
-	  << "/data/System/SysLogs/ExceptLog.txt 及尚未合并的 ex_*.txt |\n";
+	o << "# Exception Report\n\n";
+	o << "| Item | Content |\n| --- | --- |\n";
+	o << "| File | " << cell(baseName(opt.exceptLog)) << " (" << (fsize + 1023) / 1024 << " KB), the controller's "
+	  << "/data/System/SysLogs/ExceptLog.txt and the ex_*.txt not yet merged |\n";
 	set<string> procs, fws;
 	time_t first = 0, last = 0;
 	int inWin = 0;
@@ -1512,48 +1513,48 @@ int exceptReport(const Options& opt)
 		}
 		inWin += r.inWindow;
 	}
-	o << "| 异常记录 | " << recs.size() << " 条";
+	o << "| Exception records | " << recs.size();
 	if (!recs.empty())
-		o << "，" << procs.size() << " 个进程";
+		o << ", " << procs.size() << " processes";
 	if (first)
-		o << "，" << fmtTime(first) << (last != first ? " ～ " + fmtTime(last) : string());
+		o << ", " << fmtTime(first) << (last != first ? " ~ " + fmtTime(last) : string());
 	o << " |\n";
 	if (since)
 	{
-		o << "| 采集期间 | " << fmtTime(since) << (until ? " ～ " + fmtTime(until) : string()) << "：";
-		o << (inWin ? to_string(inWin) + " 条异常（结论表中标 ★）" : string("没有异常")) << " |\n";
+		o << "| During the capture | " << fmtTime(since) << (until ? " ~ " + fmtTime(until) : string()) << ": ";
+		o << (inWin ? to_string(inWin) + " exceptions (marked ★ in the summary table)" : string("no exceptions")) << " |\n";
 	}
 	if (!fws.empty())
 	{
 		string s;
 		for (const auto& f : fws)
-			s += (s.empty() ? "" : "、") + f;
-		o << "| 固件版本 | " << cell(s) << " |\n";
+			s += (s.empty() ? "" : ", ") + f;
+		o << "| Firmware version | " << cell(s) << " |\n";
 	}
-	o << "| 符号表 | ";
+	o << "| Symbol table | ";
 	if (haveSyms && !mismatch.empty())
 	{
-		o << "**与固件版本不符**：";
+		o << "**Does not match the firmware version**: ";
 		size_t n = 0;
 		for (const auto& l : mismatch)
-			o << (n++ ? "、" : "") << cell(baseName(l));
-		o << " 的符号表解析结果与 gdb 在板子上解析的函数名不一致，这些库只用 gdb 的结果（静态函数显示为 ?）。"
-			 "请上传与上面的固件同一次编译导出的符号表后重新处理";
+			o << (n++ ? ", " : "") << cell(baseName(l));
+		o << ": the symbol table results do not match the function names gdb resolved on the board, so only the gdb results are used for these libraries (static functions are shown as ?). "
+			 "Upload the symbol table exported from the same build as the firmware above and process again";
 	}
 	else if (haveSyms)
-		o << "已使用（gdb 显示为 ?? 的函数由符号表解析，并已与 gdb 解析出的函数名核对一致）";
+		o << "Used (functions that gdb shows as ?? are resolved from the symbol table, and checked against the function names resolved by gdb)";
 	else
-		o << "未上传：只有 gdb 在板子上解析出的导出函数名，静态函数显示为 ?";
+		o << "Not uploaded: only the exported function names resolved by gdb on the board are available, static functions are shown as ?";
 	o << " |\n\n";
 
 	if (recs.empty())
 	{
-		o << "没有异常记录。\n";
+		o << "No exception records.\n";
 		return 0;
 	}
 
-	o << "## 一、结论\n\n";
-	o << "| # | 时间 | 进程 | 信号 | 原因 | 出错位置 |\n| --- | --- | --- | --- | --- | --- |\n";
+	o << "## 1. Summary\n\n";
+	o << "| # | Time | Process | Signal | Cause | Fault location |\n| --- | --- | --- | --- | --- | --- |\n";
 	int seq = 0;
 	map<const Record*, int> seqOf;
 	for (const Record* r : order)
@@ -1561,7 +1562,7 @@ int exceptReport(const Options& opt)
 		seqOf[r] = ++seq;
 		string loc = r->location.empty() ? "?" : bareName(r->location);
 		if (!r->locWhere.empty())
-			loc += "（" + r->locWhere + "）";
+			loc += " (" + r->locWhere + ")";
 		o << "| " << seq << " | " << (r->inWindow ? "★ " : "") << cell(r->recorded) << " | " << cell(procText(*r)) << " | "
 		  << signalText(r->signo) << " | " << cell(r->kind) << " | " << cell(loc) << " |\n";
 	}
@@ -1570,7 +1571,7 @@ int exceptReport(const Options& opt)
 	int sec = 2;
 	if (recs.size() > 1)
 	{
-		// 相同进程、原因和位置的异常合并
+		// merge exceptions with the same process, cause and location
 		struct Group
 		{
 			string proc, kind, loc;
@@ -1602,18 +1603,18 @@ int exceptReport(const Options& opt)
 				return a.count > b.count;
 			return a.last > b.last;
 		});
-		o << "## 二、相同异常汇总\n\n";
-		o << "进程、原因和出错位置都相同的异常合并为一行，按次数排序。\n\n";
-		o << "| 进程 | 原因 | 出错位置 | 次数 | 最近一次 |\n| --- | --- | --- | --- | --- |\n";
+		o << "## 2. Identical exceptions\n\n";
+		o << "Exceptions with the same process, cause and fault location are merged into one row, sorted by count.\n\n";
+		o << "| Process | Cause | Fault location | Count | Latest |\n| --- | --- | --- | --- | --- |\n";
 		for (const auto& g : gv)
 			o << "| " << cell(g.proc) << " | " << cell(g.kind) << " | " << cell(g.loc) << " | " << g.count << " | "
-			  << fmtTime(g.last) << "（#" << g.lastSeq << "） |\n";
+			  << fmtTime(g.last) << " (#" << g.lastSeq << ") |\n";
 		o << "\n";
 		sec = 3;
 	}
 
-	const char* secName[] = {"", "一", "二", "三"};
-	o << "## " << secName[sec] << "、异常详情\n\n";
+	const char* secName[] = {"", "1", "2", "3"};
+	o << "## " << secName[sec] << ". Exception details\n\n";
 	int maxDetail = opt.exceptMax > 0 ? opt.exceptMax : 20;
 	int shown = 0, skipped = 0;
 	for (const Record* r : order)
@@ -1627,20 +1628,20 @@ int exceptReport(const Options& opt)
 		shown++;
 	}
 	if (skipped)
-		o << "另有 " << skipped << " 条较早的异常未列出详情（--except-max 调整），见上面的结论表。\n\n";
+		o << skipped << " older exceptions are not listed in detail (adjust with --except-max), see the summary table above.\n\n";
 
 	if (haveSyms && !unreadable.empty())
 	{
-		o << "符号表中找不到以下文件，其中的函数无法解析：";
+		o << "These files are not in the symbol table, so their functions cannot be resolved: ";
 		size_t n = 0;
 		for (const auto& u : unreadable)
 		{
 			if (n++ >= 10)
 			{
-				o << " 等 " << unreadable.size() << " 个";
+				o << " and others, " << unreadable.size() << " in total";
 				break;
 			}
-			o << (n > 1 ? "、" : "") << u;
+			o << (n > 1 ? ", " : "") << u;
 		}
 		o << "\n";
 	}

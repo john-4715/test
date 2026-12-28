@@ -1,137 +1,137 @@
-# perf 火焰图分析网页（perfAnalyzer/web）
+# perf flame graph analysis web page (perfAnalyzer/web)
 
-基于 lighttpd + C++ CGI 的网页工具：上传开发板采集的 perf 数据包（.tar.gz），后台自动解压，
-调用本工程的 `script/gen_flame.sh`（perf_analyzer + FlameGraph）生成火焰图和热点报告，并在网页上展示火焰图、热点报告、
-瓶颈报告、采集信息和处理日志。
+A web tool based on lighttpd + C++ CGI: upload a perf data package (.tar.gz) captured on the board; it is extracted in the background,
+this project's `script/gen_flame.sh` (perf_analyzer + FlameGraph) generates the flame graphs and hotspot report, and the web page shows the flame graphs, hotspot report,
+bottleneck report, capture info and processing log.
 
-访问地址：`http://<服务器>/perf/`
+URL: `http://<server>/perf/`
 
-## 支持的数据包
+## Supported data packages
 
-| 来源 | 包内内容 | 生成的结果 |
+| Source | Package contents | Generated results |
 | --- | --- | --- |
-| `perf_capture.sh -z` | `<进程名>_<时间>/`：perf.data、kallsyms、info.txt | 火焰图、热点报告、采集信息 |
-| PerfMonitor / `perf_bottleneck.sh` 结果目录打包 | `<进程名>_bn_<时间>/`：raw/params、cpu/perf.data、mem/perf.data、offcpu/perf.data、bottleneck_report.md | 瓶颈报告；有 cpu/perf.data 时生成 CPU 火焰图和热点报告；有 mem/perf.data 时生成内存火焰图（缺页调用栈，显示新占用的内存在哪个线程、哪个函数里；进程用 system/popen 启动的子进程合并为“启动它的线程 → child process: sh -> cp → exec 程序”，热点报告中统计各命令的启动次数）；有 offcpu/perf.data 时生成 off-CPU 火焰图（线程离开 CPU 时的调用栈，宽度是等待时间）和等待报告（futex 等待分为互斥锁、读写锁、条件变量、信号量，互斥锁/读写锁按调用点列出；需要上传符号表，libpthread 的函数才能解析。等待原因表有按 -C N 还原的“全部切换估算”列，与瓶颈报告第 2 节一致。有等待报告时，瓶颈报告第 2 节每个原因的线程和位置明细与之重复，只保留一行指向等待报告；线程表按“有活在等”的时间排序，并附 raw/offcpu.txt 中全部切换的精确睡眠、被抢占秒数） |
-| 只有 `ExceptLog.txt` 的 .tar.gz | 控制器的 /data/System/SysLogs/ExceptLog.txt | 异常报告 |
+| `perf_capture.sh -z` | `<process name>_<time>/`: perf.data, kallsyms, info.txt | Flame graph, hotspot report, capture info |
+| PerfMonitor / `perf_bottleneck.sh` result directory archive | `<process name>_bn_<time>/`: raw/params, cpu/perf.data, mem/perf.data, offcpu/perf.data, bottleneck_report.md | Bottleneck report; with cpu/perf.data, a CPU flame graph and hotspot report; with mem/perf.data, a memory flame graph (page-fault call stacks, showing in which thread and function new memory is used; child processes the process starts with system/popen are merged as "thread that started it → child process: sh -> cp → exec program", and the hotspot report counts how many times each command was started); with offcpu/perf.data, an off-CPU flame graph (call stacks when threads leave the CPU, width is wait time) and a wait report (futex waits are split into mutex, rwlock, condition variable and semaphore; mutexes/rwlocks are listed by call site; the symbol table must be uploaded for libpthread functions to be resolved. The wait reason table has an "estimate over all switches" column scaled back by -C N, matching section 2 of the bottleneck report. When there is a wait report, the per-reason thread and location details in section 2 of the bottleneck report duplicate it, so only one line pointing to the wait report is kept; the thread table is sorted by "waiting with work to do" time and adds the exact sleep and preempted seconds of all switches from raw/offcpu.txt) |
+| .tar.gz with only `ExceptLog.txt` | The controller's /data/System/SysLogs/ExceptLog.txt | Exception report |
 
-PerfMonitor 的数据包内还有 `raw/ExceptLog.txt`（控制器的异常日志），生成“异常报告”标签页（`perf_analyzer --except-log`）：
-每次崩溃的原因（缓冲区溢出、空指针、堆损坏、未捕获的 C++ 异常……）、出错位置和调用栈，gdb 显示为 ?? 的函数用上传的符号表解析，
-并与 gdb 解析出的函数名核对版本；按 info.txt 的开始时间和时长标出采集期间发生的崩溃（任务警告中提示）。
+PerfMonitor data packages also contain `raw/ExceptLog.txt` (the controller's exception log), which produces the "Exception Report" tab (`perf_analyzer --except-log`):
+the cause of each crash (buffer overflow, null pointer, heap corruption, uncaught C++ exception...), the fault location and call stack; functions gdb shows as ?? are resolved with the uploaded symbol table,
+and the version is checked against the function names gdb resolved; crashes during the capture are marked using the start time and duration in info.txt (reported in the job warnings).
 
-包内没有 `bottleneck_report.md` 时（设备上生成报告被超时中断，或采集被打断后补打包），worker 在主机上补生成：
-用 perfAnalyzer 的 `make pm_report` 编译 G4 工程 `PerfMonitorProcess/BnReport.cpp` 的主机版本（`PM_SRC` 指定源码目录，
-默认 `/home/hejr/workspace/facsplat_sw/G4_small/source/PerfMonitorProcess`，源码更新后自动重新编译），对解压出的结果目录运行，
-报告与设备上 PerfMonitor 生成的一致（主机上不到 1 秒）；不可用时改用 `perf_bottleneck.sh -R`。任务说明中会注明“已在主机上补生成”。
+When the package has no `bottleneck_report.md` (report generation on the device was interrupted by a timeout, or the package was made afterwards because the capture was interrupted), the worker generates it on the host:
+perfAnalyzer's `make pm_report` builds a host version of the G4 project's `PerfMonitorProcess/BnReport.cpp` (`PM_SRC` sets the source directory,
+default `/home/hejr/workspace/facsplat_sw/G4_small/source/PerfMonitorProcess`; it is rebuilt automatically when the source changes) and runs it on the extracted result directory;
+the report is the same as the one PerfMonitor generates on the device (under 1 s on the host). If it is not available, `perf_bottleneck.sh -R` is used instead. The job description notes "generated on the host".
 
-平台默认根据包内 info.txt 的内核架构自动识别（armv7l → SS，aarch64 → E3），也可以在上传时指定。
-用户态函数名由网页上传的符号表解析（见下节）；没有上传时火焰图中只有内核函数名，任务中会给出警告。
+By default the platform is detected from the kernel architecture in the package's info.txt (armv7l → SS, aarch64 → E3); it can also be chosen at upload time.
+User-space function names are resolved with the symbol table uploaded on the web page (see the next section); without it, flame graphs show only kernel function names and the job gives a warning.
 
-## 符号表
+## Symbol table
 
-页面左侧“符号表”卡片，只接受 G4 编译生成的符号表包 `G4_Builder/symbols/<rootfs>.syms.tar.gz`
-（`export_syms.sh` 导出，几 MB，见工程 README“符号表包”），不再接受 `rootfs_partition_unstripped` 目录：
+The "Symbol Table" card on the left of the page accepts only the symbol table package generated by the G4 build, `G4_Builder/symbols/<rootfs>.syms.tar.gz`
+(exported by `export_syms.sh`, a few MB, see "Symbol table package" in the project README); the `rootfs_partition_unstripped` directory is no longer accepted:
 
-- **添加 / 替换**：上传后后台解压到 `/var/lib/perf-web/symfs/rootfs_syms`（根目录有 `.perf-syms` 才接受），
-  之后的任务生成火焰图时用它解析函数名（`gen_flame.sh -s`），并用其中记录的 md5 核对板子上程序的版本。
-  需与板子固件同一次编译，固件更新后重新上传。
-- **删除**：删除该目录，之后的任务只有内核函数名。
-- 旧版本上传的 `symfs/rootfs_partition_unstripped`：worker 下次运行时，如果它是符号表包就改名沿用，
-  否则删除，并在页面提示重新上传符号表包。
+- **Add / Replace**: after upload it is extracted in the background to `/var/lib/perf-web/symfs/rootfs_syms` (accepted only if the root has `.perf-syms`);
+  later jobs use it to resolve function names when generating flame graphs (`gen_flame.sh -s`), and use the md5 sums recorded in it to check the version of the programs on the board.
+  It must come from the same build as the board firmware; upload it again after a firmware update.
+- **Delete**: deletes that directory; later jobs show only kernel function names.
+- `symfs/rootfs_partition_unstripped` uploaded by older versions: the next time the worker runs, it is renamed and kept if it is a symbol table package,
+  otherwise it is deleted and the page asks to upload a symbol table package again.
 
-添加和删除与任务一样排队，由 worker 在下一个任务开始前处理，正在生成的火焰图不受影响；
-新目录解压完整后才替换旧目录，解压失败时旧目录继续使用。任务详情中“符号：”显示该任务用的是哪个目录。
+Add and delete are queued like jobs and handled by the worker before the next job starts; flame graphs being generated are not affected.
+The new directory replaces the old one only after it is fully extracted; if extraction fails, the old directory stays in use. "Symbols:" in the job details shows which directory the job used.
 
-## 工作方式
+## How it works
 
 ```
-浏览器 ──上传 .tar.gz──▶ upload.cgi / symfs.cgi（www-data）
-                         写入 /var/lib/perf-web/tmp/<id>/，收完后整个目录改名到 incoming/<id>
-                                    │ systemd perf-web-worker.path 监视 incoming/
+Browser ──upload .tar.gz──▶ upload.cgi / symfs.cgi (www-data)
+                         writes /var/lib/perf-web/tmp/<id>/, renames the whole directory to incoming/<id> when complete
+                                    │ systemd perf-web-worker.path watches incoming/
                                     ▼
-                         perf-web-worker.sh（以安装用户身份运行，附加 www-data 组）
-                         校验 → 解压 → 识别类型 → gen_flame.sh → 结果写入 jobs/<id>/out/
-浏览器 ◀──任务列表、结果文件── jobs.cgi（www-data，只读取白名单内的结果文件）
+                         perf-web-worker.sh (runs as the installing user, with the extra group www-data)
+                         validate → extract → detect type → gen_flame.sh → results written to jobs/<id>/out/
+Browser ◀──job list, result files── jobs.cgi (www-data, reads only whitelisted result files)
 ```
 
-lighttpd 以 www-data 运行，访问不了 `/home/hejr`（权限 750）下的 perfAnalyzer、FlameGraph，
-所以生成火焰图交给以 hejr 身份运行的 systemd 服务完成，CGI 只负责接收上传和读取结果。
+lighttpd runs as www-data and cannot access perfAnalyzer and FlameGraph under `/home/hejr` (mode 750),
+so flame graph generation is done by a systemd service running as hejr; the CGIs only receive uploads and read results.
 
-## 安装
+## Installation
 
 ```sh
 cd /home/hejr/test/perfAnalyzer/web
-sudo ./install.sh              # 安装/更新
-sudo ./install.sh uninstall    # 卸载，保留 /var/lib/perf-web 中的任务
-sudo ./install.sh purge        # 卸载并删除任务数据
+sudo ./install.sh              # install/update
+sudo ./install.sh uninstall    # uninstall, keep the jobs in /var/lib/perf-web
+sudo ./install.sh purge        # uninstall and delete the job data
 ```
 
-安装内容：
+Installed items:
 
-| 位置 | 说明 |
+| Location | Description |
 | --- | --- |
-| `/var/www/html/perf/` | 网页和 CGI（upload.cgi、jobs.cgi、symfs.cgi） |
-| `/var/lib/perf-web/{tmp,incoming,jobs,symfs}` | 上传文件、任务结果、上传的符号表，属主 www-data，权限 2775 |
-| `/usr/local/lib/perf-web/perf-web-worker.sh` | 后台处理脚本 |
-| `/etc/perf-web/perf-web.conf` | worker 配置，已存在时不覆盖 |
-| `/etc/systemd/system/perf-web-worker.{path,service}` | worker 的 systemd 单元，以执行 sudo 的用户身份运行 |
-| `/etc/lighttpd/conf-available/20-perf-web.conf` | lighttpd 配置（启用 mod_cgi） |
+| `/var/www/html/perf/` | Web page and CGIs (upload.cgi, jobs.cgi, symfs.cgi) |
+| `/var/lib/perf-web/{tmp,incoming,jobs,symfs}` | Uploaded files, job results, uploaded symbol table; owner www-data, mode 2775 |
+| `/usr/local/lib/perf-web/perf-web-worker.sh` | Background processing script |
+| `/etc/perf-web/perf-web.conf` | Worker configuration, not overwritten if it exists |
+| `/etc/systemd/system/perf-web-worker.{path,service}` | Worker systemd units, run as the user who ran sudo |
+| `/etc/lighttpd/conf-available/20-perf-web.conf` | lighttpd configuration (enables mod_cgi) |
 
-依赖：lighttpd（mod_cgi）、g++、python3、perf、perfAnalyzer、FlameGraph。
+Dependencies: lighttpd (mod_cgi), g++, python3, perf, perfAnalyzer, FlameGraph.
 
-## 版本信息
+## Version info
 
-网页右上角显示“版本 x · 安装于 日期 · 作者 x”，来自 `www/version.json`（`version`、`author`）。
-发布新版本时修改其中的 `version`；`install.sh` 安装时自动加上安装日期，安装包的 `MANIFEST.txt` 也记录版本和作者。
+The top right of the page shows "Version x · installed date · author x", from `www/version.json` (`version`, `author`).
+Change `version` there when releasing a new version; `install.sh` adds the install date automatically, and the package's `MANIFEST.txt` also records the version and author.
 
-## 配置
+## Configuration
 
-worker 配置 `/etc/perf-web/perf-web.conf`（修改后下次处理任务时生效）：
+Worker configuration `/etc/perf-web/perf-web.conf` (changes take effect the next time a job is processed):
 
-| 配置 | 默认值 | 说明 |
+| Setting | Default | Description |
 | --- | --- | --- |
-| `ANALYZER_DIR` | `/home/hejr/test/perfAnalyzer` | perfAnalyzer 工程根目录（本目录的上一级：Makefile、script/gen_flame.sh） |
-| `FLAMEGRAPH` | `/home/hejr/FlameGraph` | FlameGraph 脚本目录 |
-| `MAX_JOBS` | 50 | 最多保留的任务数，超过时删除最旧的 |
-| `MAX_EXTRACT_MB` | 4096 | 解压后的总大小上限 |
-| `JOB_TIMEOUT` | 1800 | 生成火焰图的最长时间（秒） |
-| `KEEP_INTERMEDIATE` | 0 | 1 = 保留解压出的数据和 perf script 中间文件 |
-| `SYMFS_DIR` | `<DATA_DIR>/symfs/rootfs_syms` | 上传的符号表解压位置（网页“删除”会删除整个目录） |
-| `MAX_SYMFS_EXTRACT_MB` | 1024 | 符号表包解压后的总大小上限 |
+| `ANALYZER_DIR` | `/home/hejr/test/perfAnalyzer` | perfAnalyzer project root (the parent of this directory: Makefile, script/gen_flame.sh) |
+| `FLAMEGRAPH` | `/home/hejr/FlameGraph` | FlameGraph script directory |
+| `MAX_JOBS` | 50 | Maximum number of jobs kept; the oldest are deleted beyond that |
+| `MAX_EXTRACT_MB` | 4096 | Limit on the total extracted size |
+| `JOB_TIMEOUT` | 1800 | Maximum time to generate the flame graphs (s) |
+| `KEEP_INTERMEDIATE` | 0 | 1 = keep the extracted data and perf script intermediate files |
+| `SYMFS_DIR` | `<DATA_DIR>/symfs/rootfs_syms` | Where the uploaded symbol table is extracted ("Delete" on the web page deletes the whole directory) |
+| `MAX_SYMFS_EXTRACT_MB` | 1024 | Limit on the total extracted size of the symbol table package |
 
-编译时配置（`cgi-src/Makefile`，修改后重新运行 install.sh）：`DATA_DIR`（数据目录）、`MAX_UPLOAD_MB`（数据包上传上限，默认 1024 MB）、`MAX_SYMFS_MB`（符号表包上传上限，默认 256 MB）。
+Build-time configuration (`cgi-src/Makefile`, run install.sh again after changing it): `DATA_DIR` (data directory), `MAX_UPLOAD_MB` (data package upload limit, default 1024 MB), `MAX_SYMFS_MB` (symbol table package upload limit, default 256 MB).
 
-## 部署到另一台 Ubuntu（安装包）
+## Deploying to another Ubuntu machine (installation package)
 
-工程的 `package/build_package.sh` 把整个 perfAnalyzer 工程（含本目录）、FlameGraph、主机版 perf、交叉编译工具链
-打成一个安装包（符号表部署后在网页上传），目标机上解压后执行 `sudo ./setup.sh` 即可，不依赖本机的 `/home/hejr` 路径：
-
-```sh
-cd ../package && ./build_package.sh  # 输出 ../dist/perf-web-bundle-<日期>.tar.gz（约 300 MB）
-```
-
-安装位置、选项和排查见 [package/README.md](../package/README.md)（也随安装包一起发布）。
-
-## 本地测试（不需要 root）
+The project's `package/build_package.sh` packs the whole perfAnalyzer project (including this directory), FlameGraph, a host perf and the cross toolchain
+into one installation package (the symbol table is uploaded on the web page after deployment). On the target machine, extract it and run `sudo ./setup.sh`; it does not depend on this machine's `/home/hejr` paths:
 
 ```sh
-./dev-server.sh 8081     # 访问 http://localhost:8081/perf/，Ctrl+C 退出
+cd ../package && ./build_package.sh  # outputs ../dist/perf-web-bundle-<date>.tar.gz (about 300 MB)
 ```
 
-lighttpd、CGI 和 worker 都以当前用户运行，数据放在临时目录，退出后删除。
+For install locations, options and troubleshooting see [package/README.md](../package/README.md) (also shipped in the installation package).
 
-## 安全措施
+## Local testing (no root needed)
 
-- 上传只接受 gzip 文件，大小有上限；文件名只用于显示。
-- 解压前检查压缩包：拒绝绝对路径和 `../`，限制解压后的总大小。数据包只允许普通文件和目录；
-  符号表包允许符号链接（GNU tar 不会经由链接把文件写到解压目录之外），且根目录必须有 `.perf-syms`。
-- jobs.cgi 只读取白名单中的结果文件，任务 ID 严格校验，防止路径穿越。
-- 处理中的任务不能删除。
+```sh
+./dev-server.sh 8081     # open http://localhost:8081/perf/, Ctrl+C to quit
+```
 
-## 排查
+lighttpd, the CGIs and the worker all run as the current user; data is kept in a temporary directory and deleted on exit.
 
-| 现象 | 处理 |
+## Security measures
+
+- Uploads accept only gzip files, with a size limit; the file name is only used for display.
+- Archives are checked before extraction: absolute paths and `../` are rejected, and the total extracted size is limited. Data packages may contain only regular files and directories;
+  symbol table packages may contain symbolic links (GNU tar does not write files outside the extraction directory through links), and the root must have `.perf-syms`.
+- jobs.cgi reads only whitelisted result files, and job IDs are strictly validated to prevent path traversal.
+- Jobs being processed cannot be deleted.
+
+## Troubleshooting
+
+| Symptom | Action |
 | --- | --- |
-| 任务一直“排队中” | `systemctl status perf-web-worker.path`，`journalctl -u perf-web-worker.service` |
-| 失败：没有生成任何结果 | 看详情页“处理日志”中的 gen_flame.log |
-| 警告：版本不一致 | 板子上的程序和符号表不是同一次编译，函数名可能错位 |
-| perfAnalyzer 重新编译失败 | `build/` 是 root 所有时，执行 `sudo chown -R hejr:hejr /home/hejr/test/perfAnalyzer` |
+| Job stays "Queued" | `systemctl status perf-web-worker.path`, `journalctl -u perf-web-worker.service` |
+| Failed: no results generated | See gen_flame.log under "Processing Log" on the details page |
+| Warning: version mismatch | The programs on the board and the symbol table are not from the same build; function names may be wrong |
+| perfAnalyzer rebuild fails | If `build/` is owned by root, run `sudo chown -R hejr:hejr /home/hejr/test/perfAnalyzer` |

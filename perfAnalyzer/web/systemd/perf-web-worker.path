@@ -1,8 +1,8 @@
 [Unit]
-Description=perf-web：监视上传目录，有新任务时启动 worker 生成火焰图和报告
+Description=perf-web: watch the upload directory and start the worker to generate flame graphs and reports when there is a new job
 
 [Path]
-# upload.cgi 把完整收到的任务目录改名到这里；worker 处理时移走，目录变空
+# upload.cgi renames each fully received job directory to here; the worker moves it away when processing, so the directory becomes empty
 DirectoryNotEmpty=@DATA_DIR@/incoming
 Unit=perf-web-worker.service
 

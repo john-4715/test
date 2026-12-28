@@ -1,4 +1,4 @@
-# 编译产物
+# Build output
 build/
 /perf_analyzer
 *.o
@@ -7,6 +7,6 @@ web/www/cgi-bin/*.cgi
 web/cgi-src/.config
 script/latprobe
 
-# 生成结果
+# Generated results
 report/
 dist/

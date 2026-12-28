@@ -1,17 +1,18 @@
-// latprobe.c - 测量线程唤醒延迟（简化版 cyclictest，板子上没有 cyclictest 时使用）
+// latprobe.c - measure thread wakeup latency (a simplified cyclictest, for boards without cyclictest)
 //
-// 原理：线程按固定周期用 clock_nanosleep(TIMER_ABSTIME) 睡眠，醒来后读取当前时间，
-// 实际唤醒时间与预定时间之差就是调度/响应延迟。系统里有长时间关中断、关抢占、
-// 高优先级线程占满 CPU 时，延迟会明显变大。
+// How it works: the thread sleeps with clock_nanosleep(TIMER_ABSTIME) at a fixed period and reads the current time
+// after waking up; the difference between the actual and the scheduled wakeup time is the scheduling/response latency.
+// When the system disables interrupts or preemption for a long time, or high-priority threads use up the CPU,
+// the latency grows noticeably.
 //
-// 编译（板子是 32 位 ARM）：
+// Build (the board is 32-bit ARM):
 //   CC=/opt/arm-buildroot-linux-gnueabihf_sdk-buildroot/bin/arm-buildroot-linux-gnueabihf-gcc
 //   $CC -O2 -Wall -o latprobe latprobe.c -lpthread -lrt
 //
-// 用法：latprobe [-d 秒] [-i 周期微秒] [-p 实时优先级] [-q]
-//   -p 0   普通线程（SCHED_OTHER），反映普通业务线程能拿到 CPU 的及时程度
-//   -p N   SCHED_FIFO 优先级 N（1-99），反映实时线程的最坏响应时间（需要 root）
-//   -q     只输出一行 key=value 结果，供脚本解析
+// Usage: latprobe [-d seconds] [-i period_us] [-p realtime_priority] [-q]
+//   -p 0   normal thread (SCHED_OTHER), shows how promptly normal application threads get the CPU
+//   -p N   SCHED_FIFO priority N (1-99), shows the worst-case response time of realtime threads (needs root)
+//   -q     print only one line of key=value results, for scripts to parse
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -24,7 +25,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define HIST_US 10000 // 直方图范围 0..9999 us，超出的单独计数
+#define HIST_US 10000 // histogram range 0..9999 us, values above are counted separately
 
 static volatile sig_atomic_t stop_flag;
 static void on_signal(int sig) { (void)sig; stop_flag = 1; }
@@ -51,7 +52,7 @@ static unsigned pct_us(const unsigned* hist, unsigned long long n, unsigned long
 			return i;
 	}
 	(void)over;
-	return HIST_US; // 落在溢出区
+	return HIST_US; // falls into the overflow bucket
 }
 
 int main(int argc, char** argv)
@@ -66,29 +67,29 @@ int main(int argc, char** argv)
 		case 'p': prio = atoi(optarg); break;
 		case 'q': quiet = 1; break;
 		default:
-			fprintf(stderr, "用法: %s [-d 秒] [-i 周期微秒] [-p 实时优先级 0=普通] [-q]\n", argv[0]);
+			fprintf(stderr, "Usage: %s [-d seconds] [-i period_us] [-p realtime_priority 0=normal] [-q]\n", argv[0]);
 			return c == 'h' ? 0 : 1;
 		}
 	}
 	if (duration <= 0 || interval_us < 100 || prio < 0 || prio > 99)
 	{
-		fprintf(stderr, "参数无效：时长须 >0，周期须 >=100us，优先级 0-99\n");
+		fprintf(stderr, "Invalid arguments: duration must be >0, period >=100us, priority 0-99\n");
 		return 1;
 	}
 
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 
-	// 锁定内存，避免缺页影响测量
+	// lock memory so page faults do not affect the measurement
 	if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0 && !quiet)
-		fprintf(stderr, "警告：mlockall 失败（%s），结果可能包含缺页延迟\n", strerror(errno));
+		fprintf(stderr, "WARNING: mlockall failed (%s), results may include page-fault latency\n", strerror(errno));
 
 	if (prio > 0)
 	{
 		struct sched_param sp = { .sched_priority = prio };
 		if (sched_setscheduler(0, SCHED_FIFO, &sp) != 0)
 		{
-			fprintf(stderr, "设置 SCHED_FIFO %d 失败：%s（需要 root）\n", prio, strerror(errno));
+			fprintf(stderr, "Setting SCHED_FIFO %d failed: %s (needs root)\n", prio, strerror(errno));
 			return 1;
 		}
 	}
@@ -123,14 +124,14 @@ int main(int argc, char** argv)
 			over++;
 		if (ts_ns(&now) >= end_ns)
 			break;
-		// 延迟超过一个周期时，跳过已经错过的周期，避免连续补偿造成假延迟
+		// when the latency exceeds one period, skip the missed periods so catching up does not cause false latency
 		if (ts_ns(&now) - ts_ns(&next) > (long long)interval_us * 1000)
 			next = now;
 	}
 
 	if (n == 0)
 	{
-		fprintf(stderr, "没有采到样本\n");
+		fprintf(stderr, "No samples collected\n");
 		return 1;
 	}
 
@@ -154,13 +155,13 @@ int main(int argc, char** argv)
 	}
 	else
 	{
-		printf("调度策略 %s 优先级 %d，周期 %d us，样本 %llu 个\n", prio ? "SCHED_FIFO" : "SCHED_OTHER", prio,
+		printf("Policy %s priority %d, period %d us, %llu samples\n", prio ? "SCHED_FIFO" : "SCHED_OTHER", prio,
 			   interval_us, n);
-		printf("唤醒延迟（us）：最小 %lld，平均 %llu，P50 %u，P99 %u，P99.9 %u，最大 %lld\n", min_ns / 1000,
+		printf("Wakeup latency (us): min %lld, avg %llu, P50 %u, P99 %u, P99.9 %u, max %lld\n", min_ns / 1000,
 			   sum_ns / n / 1000, p50, p99, p999, max_ns / 1000);
-		printf("超过 100us：%llu 次，超过 1ms：%llu 次，超过 10ms：%llu 次\n", ge100, ge1000, over);
+		printf("Over 100us: %llu, over 1ms: %llu, over 10ms: %llu\n", ge100, ge1000, over);
 		if (p999 >= HIST_US)
-			printf("（P99.9 超出直方图范围 10ms，按 10ms 显示）\n");
+			printf("(P99.9 exceeds the 10ms histogram range, shown as 10ms)\n");
 	}
 	return 0;
 }

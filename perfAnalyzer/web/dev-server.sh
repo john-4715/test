@@ -1,8 +1,8 @@
 #!/bin/sh
-# dev-server.sh - 不安装、不需要 root，直接用当前目录的代码启动测试用 lighttpd 和 worker
+# dev-server.sh - start a test lighttpd and worker directly from the code in this directory, without installing and without root
 #
-# 用法：./dev-server.sh [端口]   （默认 8081），然后访问 http://localhost:8081/perf/
-# lighttpd、CGI 和 worker 都以当前用户运行，数据放在临时目录，Ctrl+C 退出后删除。
+# Usage: ./dev-server.sh [port]   (default 8081), then open http://localhost:8081/perf/
+# lighttpd, the CGI and the worker all run as the current user; data is kept in a temporary directory that is deleted after Ctrl+C.
 
 SRC_DIR=$(cd "$(dirname "$0")" && pwd)
 PORT=${1:-8081}
@@ -18,7 +18,7 @@ trap 'exit 130' INT TERM
 make -s -C "$SRC_DIR/cgi-src" || exit 1
 
 mkdir -p "$TMP/root" "$TMP/data/tmp" "$TMP/data/incoming" "$TMP/data/jobs" "$TMP/data/symfs"
-# 用软链接让 URL 路径与正式部署一致（/perf/...）
+# Use a symbolic link so the URL path matches the real deployment (/perf/...)
 ln -s "$SRC_DIR/www" "$TMP/root/perf"
 
 cat > "$TMP/lighttpd.conf" <<CONF
@@ -35,7 +35,7 @@ setenv.add-environment = ( "PERF_WEB_DATA" => "$TMP/data" )
 include "$SRC_DIR/lighttpd/20-perf-web.conf"
 CONF
 
-# 代替 systemd 的 path 单元：每 2 秒检查一次是否有新任务
+# Replaces the systemd path unit: check for new jobs every 2 seconds
 (
     while :; do
         PERF_WEB_DATA="$TMP/data" PERF_WEB_CONF="$SRC_DIR/worker/perf-web.conf" \
@@ -45,6 +45,6 @@ CONF
 ) &
 WORKER_PID=$!
 
-echo "perf 火焰图分析测试服务：http://localhost:$PORT/perf/  （Ctrl+C 退出）"
-echo "worker 日志：$TMP/worker.log"
+echo "perf flame graph analysis test server: http://localhost:$PORT/perf/  (Ctrl+C to quit)"
+echo "worker log: $TMP/worker.log"
 lighttpd -D -f "$TMP/lighttpd.conf"

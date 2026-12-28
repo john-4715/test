@@ -1,89 +1,89 @@
-# perf 火焰图分析服务安装包
+# perf flame graph analysis service install bundle
 
-在一台 Ubuntu 虚拟机上部署 perf 火焰图分析网页（perfAnalyzer/web）：上传开发板采集的 perf 数据包，
-自动生成火焰图、热点报告和瓶颈报告。安装包包含运行所需的全部工具：
+Deploys the perf flame graph analysis web page (perfAnalyzer/web) on an Ubuntu VM: upload perf data packages captured on the boards,
+and flame graphs, hotspot reports and bottleneck reports are generated automatically. The bundle contains all the tools needed to run it:
 
-| 内容 | 安装位置 | 说明 |
+| Content | Install location | Description |
 | --- | --- | --- |
-| perfAnalyzer 工程 | `/opt/perf-web/perfAnalyzer` | perf_analyzer（安装时编译）、script/gen_flame.sh、perf_bottleneck.sh |
-| 网页服务 | 源码在 `/opt/perf-web/perfAnalyzer/web`，网页在 `/var/www/html/perf` | lighttpd + C++ CGI 网页、后台 worker |
+| perfAnalyzer project | `/opt/perf-web/perfAnalyzer` | perf_analyzer (built during installation), script/gen_flame.sh, perf_bottleneck.sh |
+| Web service | source in `/opt/perf-web/perfAnalyzer/web`, web pages in `/var/www/html/perf` | lighttpd + C++ CGI web pages, background worker |
 | FlameGraph | `/opt/perf-web/FlameGraph` | flamegraph.pl |
-| perf | `/usr/local/bin/perf` → `/opt/perf-web/perf` | 只在系统没有可用的 perf 时安装；依赖库只补系统缺少的 |
-| 交叉编译工具链 | `/opt/arm-buildroot-linux-gnueabihf_sdk-buildroot` | 与开发机路径相同；gen_flame.sh 用其中的 strip 核对板子上程序的版本，也可用于交叉编译 |
-| 符号表 | 不在安装包中，部署后在网页上传，存放在 `/var/lib/perf-web/symfs` | G4 编译生成的符号表包（`*.syms.tar.gz`），火焰图据此解析用户态函数名 |
+| perf | `/usr/local/bin/perf` → `/opt/perf-web/perf` | installed only when the system has no working perf; only the libraries the system lacks are added |
+| Cross toolchain | `/opt/arm-buildroot-linux-gnueabihf_sdk-buildroot` | same path as on the development machine; gen_flame.sh uses its strip to check the version of the program on the board, it can also be used for cross-compiling |
+| Symbol tables | not in the bundle; uploaded in the web page after deployment, stored in `/var/lib/perf-web/symfs` | symbol table package built by G4 (`*.syms.tar.gz`), used by the flame graphs to resolve user-space function names |
 
-包内的 `MANIFEST.txt` 记录了 perf、工具链的版本。
+`MANIFEST.txt` in the bundle records the versions of perf and the toolchain.
 
-## 要求
+## Requirements
 
-- Ubuntu 22.04 或更新版本，x86_64
-- 一个能 sudo 的普通用户（后台 worker 以该用户身份运行）
-- 80 端口空闲（lighttpd）
-- 磁盘约 2 GB（工具链约 800 MB）
-- 能访问 apt 软件源；离线时用 `--no-apt`，需预先装好 lighttpd、g++、make、python3、perl、file
+- Ubuntu 22.04 or later, x86_64
+- A normal user that can sudo (the background worker runs as this user)
+- Port 80 free (lighttpd)
+- About 2 GB of disk (the toolchain is about 800 MB)
+- Access to the apt package sources; when offline use `--no-apt` and install lighttpd, g++, make, python3, perl, file beforehand
 
-## 安装
+## Installation
 
 ```sh
-sha256sum -c perf-web-bundle-*.tar.gz.sha256     # 可选：校验
+sha256sum -c perf-web-bundle-*.tar.gz.sha256     # optional: verify
 tar -xzf perf-web-bundle-*.tar.gz
 cd perf-web-bundle-*
 sudo ./setup.sh
 ```
 
-完成后访问 `http://<虚拟机IP>/perf/`，先在网页左侧“符号表”上传 G4 编译生成的符号表包（见下方“使用”）。
-重复执行 `setup.sh` 即为更新：程序被替换，已上传的符号表、已有的任务和 `/etc/perf-web/perf-web.conf` 中的配置保留；工具链目录已存在时跳过（`--force-toolchain` 覆盖）。
-旧版安装包装在 `/opt/perf-web/perf_web` 的网页服务源码会在更新后删除（现在位于 `/opt/perf-web/perfAnalyzer/web`）。
+Then open `http://<VM IP>/perf/` and first upload the symbol table package built by G4 under "Symbol Table" on the left of the web page (see "Usage" below).
+Running `setup.sh` again updates the installation: the programs are replaced, while uploaded symbol tables, existing jobs and the configuration in `/etc/perf-web/perf-web.conf` are kept; the toolchain is skipped when its directory already exists (`--force-toolchain` overwrites it).
+The web service source installed by older bundles in `/opt/perf-web/perf_web` is deleted after the update (it is now in `/opt/perf-web/perfAnalyzer/web`).
 
-| 选项 | 说明 |
+| Option | Description |
 | --- | --- |
-| `--no-apt` | 不调用 apt（离线环境），缺少的软件包只提示 |
-| `--user NAME` | worker 以 NAME 身份运行（默认是执行 sudo 的用户） |
-| `--force-toolchain` | 工具链目录已存在时也覆盖 |
-| `uninstall` | 卸载网页服务和 `/opt/perf-web`，保留任务数据和工具链（也可用 `uninstall.sh`，见下） |
-| `purge` | 同上，并删除任务数据 `/var/lib/perf-web` |
+| `--no-apt` | do not call apt (offline environment), only report missing packages |
+| `--user NAME` | run the worker as NAME (default: the user running sudo) |
+| `--force-toolchain` | overwrite the toolchain directory even if it exists |
+| `uninstall` | uninstall the web service and `/opt/perf-web`, keep job data and toolchain (`uninstall.sh` can also be used, see below) |
+| `purge` | same as above, and delete the job data `/var/lib/perf-web` |
 
-## 卸载
+## Uninstall
 
-安装包里带有卸载脚本 `uninstall.sh`，在解压出的安装包目录中执行（安装后删掉了安装包时，从任意一个版本的安装包里取出 `uninstall.sh` 即可）：
+The bundle includes an uninstall script `uninstall.sh`; run it in the extracted bundle directory (if the bundle was deleted after installation, take `uninstall.sh` from any version of the bundle):
 
 ```sh
 cd perf-web-bundle-*
-sudo ./uninstall.sh              # 卸载，保留任务数据和交叉编译工具链
-sudo ./uninstall.sh --purge      # 同时删除任务数据和上传的符号表（/var/lib/perf-web）
-sudo ./uninstall.sh --all        # 同时删除任务数据和交叉编译工具链
+sudo ./uninstall.sh              # uninstall, keep job data and cross toolchain
+sudo ./uninstall.sh --purge      # also delete job data and uploaded symbol tables (/var/lib/perf-web)
+sudo ./uninstall.sh --all        # also delete job data and the cross toolchain
 ```
 
-执行前会列出要删除和保留的内容并询问确认（`-y` 跳过）。删除：网页 `/var/www/html/perf`、lighttpd 配置
-`20-perf-web.conf`、worker 服务、`/usr/local/lib/perf-web`、`/etc/perf-web`、`/opt/perf-web`、指向 `/opt/perf-web` 的
-`/usr/local/bin/perf`。apt 安装的软件包（lighttpd、g++ 等）不卸载，lighttpd 的 mod_cgi 保持启用。
+Before running it lists what will be deleted and kept and asks for confirmation (`-y` skips it). Deleted: web pages `/var/www/html/perf`, lighttpd configuration
+`20-perf-web.conf`, the worker service, `/usr/local/lib/perf-web`, `/etc/perf-web`, `/opt/perf-web`, and
+`/usr/local/bin/perf` when it points to `/opt/perf-web`. Packages installed with apt (lighttpd, g++, etc.) are not removed, and lighttpd's mod_cgi stays enabled.
 
-## 使用
+## Usage
 
-1. 在开发板上采集：PerfMonitor 的结果（`/data/perfwork/PerfMonitor/*.tar.gz`）或 `perf_capture.sh -z` 的打包文件
-2. 在网页左侧“符号表”上传与板子固件同一次编译的符号表包 `G4_Builder/symbols/<rootfs>.syms.tar.gz`
-   （几 MB，固件更新后重新上传；不再接受 rootfs_partition_unstripped 目录）。没有上传时火焰图中只有内核函数名
-3. 网页上传 .tar.gz，任务列表中等待处理完成，查看火焰图、热点报告、瓶颈报告
+1. Capture on the board: PerfMonitor results (`/data/perfwork/PerfMonitor/*.tar.gz`) or the package made by `perf_capture.sh -z`
+2. Under "Symbol Table" on the left of the web page, upload the symbol table package `G4_Builder/symbols/<rootfs>.syms.tar.gz` from the same build as the board firmware
+   (a few MB; upload it again after a firmware update; rootfs_partition_unstripped directories are no longer accepted). Without it the flame graphs show only kernel function names
+3. Upload the .tar.gz in the web page, wait in the job list until processing is done, then view the flame graphs, hotspot report and bottleneck report
 
-任务详情中出现“版本不一致”警告，说明板子上的程序和符号表不是同一次编译，函数名可能错位。
+A "Version mismatch" warning in the job details means the program on the board and the symbol tables are not from the same build, so function names may be wrong.
 
-## 排查
+## Troubleshooting
 
-| 现象 | 处理 |
+| Symptom | Action |
 | --- | --- |
-| 网页打不开 | `systemctl status lighttpd`；其他机器访问不了时检查防火墙：`sudo ufw allow 80/tcp` |
-| 任务一直“排队中” | `systemctl status perf-web-worker.path`，`journalctl -u perf-web-worker.service` |
-| 找不到 perf / perf 无法运行 | `sudo apt-get install linux-tools-generic linux-tools-$(uname -r)` 后重新执行 `setup.sh` |
-| 函数名没有解析 | 确认已在网页上传符号表包，且与固件一致；查看任务的 gen_flame.log |
+| Web page does not open | `systemctl status lighttpd`; when other machines cannot reach it, check the firewall: `sudo ufw allow 80/tcp` |
+| Job stays "Queued" | `systemctl status perf-web-worker.path`, `journalctl -u perf-web-worker.service` |
+| perf not found / perf does not run | `sudo apt-get install linux-tools-generic linux-tools-$(uname -r)`, then run `setup.sh` again |
+| Function names not resolved | make sure the symbol table package was uploaded in the web page and matches the firmware; check the job's gen_flame.log |
 
-更多说明见 `/opt/perf-web/perfAnalyzer/README.md` 和 `/opt/perf-web/perfAnalyzer/web/README.md`。
+More information in `/opt/perf-web/perfAnalyzer/README.md` and `/opt/perf-web/perfAnalyzer/web/README.md`.
 
-## 生成安装包（在开发机上）
+## Building the bundle (on the development machine)
 
 ```sh
 cd perfAnalyzer/package
-./build_package.sh                                   # 默认：程序 + perf + ARM 工具链
-./build_package.sh -t none                           # 不含工具链（约 20 MB）
+./build_package.sh                                   # default: programs + perf + ARM toolchain
+./build_package.sh -t none                           # without toolchain (about 20 MB)
 ```
 
-输出在 `perfAnalyzer/dist/perf-web-bundle-<日期>.tar.gz`。
+Output is `perfAnalyzer/dist/perf-web-bundle-<date>.tar.gz`.

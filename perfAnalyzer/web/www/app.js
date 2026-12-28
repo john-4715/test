@@ -1,13 +1,13 @@
-// app.js - perf 火焰图分析页面：上传数据包、任务列表、火焰图和报告展示
+// app.js - perf flame graph analysis page: data package upload, job list, flame graphs and reports
 'use strict';
 
 const API_UPLOAD = 'cgi-bin/upload.cgi';
 const API_JOBS = 'cgi-bin/jobs.cgi';
 const API_SYMFS = 'cgi-bin/symfs.cgi';
 
-const STATE_TEXT = { queued: '排队中', running: '处理中', done: '完成', failed: '失败' };
-const TYPE_TEXT = { capture: '采集包', bottleneck: '瓶颈结果', except: '异常日志' };
-// 标签页 → 需要的结果文件
+const STATE_TEXT = { queued: 'Queued', running: 'Processing', done: 'Done', failed: 'Failed' };
+const TYPE_TEXT = { capture: 'Capture package', bottleneck: 'Bottleneck results', except: 'Exception log' };
+// Tab -> result files it needs
 const TAB_FILES = {
   flame: ['flame.svg'],
   memflame: ['flame_mem.svg'],
@@ -25,14 +25,14 @@ const $ = (sel) => document.querySelector(sel);
 let jobs = [];
 let selectedId = null;
 let currentTab = null;
-let tabPinned = false;      // 用户手动选过标签后保持不变，否则随任务状态自动选择
-let shownKey = '';          // 当前详情页显示的内容对应的状态，变化时才重新加载
+let tabPinned = false;      // Stays fixed once the user picks a tab, otherwise chosen automatically from the job state
+let shownKey = '';          // State of the content shown in the details pane; reload only when it changes
 let pollTimer = null;
 let chosenFile = null;
-let symfs = { status: { state: 'none' }, pending: [] };  // 上传的符号表状态（jobs.cgi?op=list 返回）
+let symfs = { status: { state: 'none' }, pending: [] };  // State of the uploaded symbol table (returned by jobs.cgi?op=list)
 let symfsUploading = false;
 
-// ---------------- 工具 ----------------
+// ---------------- Helpers ----------------
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -53,7 +53,7 @@ function fileUrl(id, name, download) {
 async function api(url, options) {
   const resp = await fetch(url, options);
   let data = null;
-  try { data = await resp.json(); } catch (e) { /* 非 JSON */ }
+  try { data = await resp.json(); } catch (e) { /* not JSON */ }
   if (!resp.ok) throw new Error((data && data.error) || `HTTP ${resp.status}`);
   return data;
 }
@@ -62,19 +62,19 @@ async function fetchText(url) {
   const resp = await fetch(url, { cache: 'no-store' });
   if (!resp.ok) {
     let msg = `HTTP ${resp.status}`;
-    try { msg = (await resp.json()).error || msg; } catch (e) { /* 忽略 */ }
+    try { msg = (await resp.json()).error || msg; } catch (e) { /* ignore */ }
     throw new Error(msg);
   }
   return resp.text();
 }
 
-// ---------------- Markdown 渲染（只支持报告中用到的语法） ----------------
+// ---------------- Markdown rendering (only the syntax used in the reports) ----------------
 
 function inline(text) {
   return text.split(/(`[^`]+`)/).map((part) => {
     if (part.length > 1 && part.startsWith('`') && part.endsWith('`')) return `<code>${esc(part.slice(1, -1))}</code>`;
-    // **加粗**：前面是行首/空白/标点，避免把函数签名里的 CpcMsg** 当成加粗
-    return esc(part).replace(/(^|[\s>（(：:，,、])\*\*([^*\s](?:[^*]*?[^*\s])?)\*\*(?=$|[\s（(：:，,。）)、；;])/g, '$1<strong>$2</strong>');
+    // **bold**: must follow line start/whitespace/punctuation (ASCII or Chinese, reports may contain both), so CpcMsg** in a function signature is not taken as bold
+    return esc(part).replace(/(^|[\s>\uFF08(\uFF1A:\uFF0C,\u3001])\*\*([^*\s](?:[^*]*?[^*\s])?)\*\*(?=$|[\s\uFF08(\uFF1A:\uFF0C,\u3002\uFF09)\u3001\uFF1B;])/g, '$1<strong>$2</strong>');
   }).join('');
 }
 
@@ -97,7 +97,7 @@ function renderMarkdown(md) {
     para = [];
   };
 
-  // 列表：按缩进处理嵌套，缩进的非列表行作为上一项的续行
+  // Lists: nesting by indentation; an indented non-list line continues the previous item
   function parseList() {
     const first = lines[i].match(LIST_RE);
     const indent = first[1].length;
@@ -193,16 +193,16 @@ function renderMarkdown(md) {
   return html;
 }
 
-// ---------------- 上传 ----------------
+// ---------------- Upload ----------------
 
 function chooseFile(file) {
   chosenFile = file || null;
   const drop = $('#drop');
   if (chosenFile) {
-    $('#drop-text').textContent = `${chosenFile.name}（${fmtSize(chosenFile.size)}）`;
+    $('#drop-text').textContent = `${chosenFile.name} (${fmtSize(chosenFile.size)})`;
     drop.classList.add('has-file');
   } else {
-    $('#drop-text').textContent = '拖放 .tar.gz 到这里，或点击选择文件';
+    $('#drop-text').textContent = 'Drop a .tar.gz here, or click to choose a file';
     drop.classList.remove('has-file');
   }
   $('#upload').disabled = !chosenFile;
@@ -216,7 +216,7 @@ function showUploadMsg(text, kind) {
   el.className = 'msg ' + (kind || '');
 }
 
-// 上传文件（请求体就是文件本身），在 progressSel 指定的进度条上显示进度；完成后调用 done(ok, data|错误信息)
+// Upload a file (the request body is the file itself), showing progress on the progress bar given by progressSel; when finished calls done(ok, data|error message)
 function sendFile(url, file, progressSel, done) {
   const xhr = new XMLHttpRequest();
   const box = $(progressSel);
@@ -237,13 +237,13 @@ function sendFile(url, file, progressSel, done) {
   xhr.onload = () => {
     box.hidden = true;
     let data = null;
-    try { data = JSON.parse(xhr.responseText); } catch (e) { /* 忽略 */ }
+    try { data = JSON.parse(xhr.responseText); } catch (e) { /* ignore */ }
     if (xhr.status === 200 && data && data.ok) done(true, data);
     else done(false, (data && data.error) || `HTTP ${xhr.status}`);
   };
   xhr.onerror = () => {
     box.hidden = true;
-    done(false, '网络错误');
+    done(false, 'Network error');
   };
   xhr.open('POST', url);
   xhr.setRequestHeader('Content-Type', 'application/octet-stream');
@@ -253,7 +253,7 @@ function sendFile(url, file, progressSel, done) {
 function upload() {
   if (!chosenFile) return;
   if (!/\.(tar\.gz|tgz)$/i.test(chosenFile.name) &&
-      !confirm(`${chosenFile.name} 不是 .tar.gz 文件，仍要上传吗？`)) return;
+      !confirm(`${chosenFile.name} is not a .tar.gz file. Upload it anyway?`)) return;
 
   const qs = new URLSearchParams({
     name: chosenFile.name,
@@ -266,17 +266,17 @@ function upload() {
     if (ok) {
       chooseFile(null);
       $('#file').value = '';
-      showUploadMsg('上传完成，正在后台处理，处理完成后会自动显示结果。', 'ok');
-      selectJob(res.id, null);   // 处理中显示日志，完成后自动切到火焰图
+      showUploadMsg('Upload complete. Processing in the background; the results are shown automatically when done.', 'ok');
+      selectJob(res.id, null);   // Show the log while processing, switch to the flame graph automatically when done
       loadJobs();
     } else {
-      showUploadMsg('上传失败：' + res, 'error');
+      showUploadMsg('Upload failed: ' + res, 'error');
       $('#upload').disabled = !chosenFile;
     }
   });
 }
 
-// ---------------- 符号表（G4 编译生成的 <rootfs>.syms.tar.gz） ----------------
+// ---------------- Symbol table (<rootfs>.syms.tar.gz generated by the G4 build) ----------------
 
 function showSymfsMsg(text, kind) {
   const el = $('#symfs-msg');
@@ -293,60 +293,60 @@ function renderSymfs() {
   const s = symfs.status || {};
   const lines = [];
   if (s.busy) {
-    lines.push(`<span class="dot busy"></span>${esc(s.busy)}…`);
+    lines.push(`<span class="dot busy"></span>${esc(s.busy)}...`);
   } else if (s.state === 'ready') {
-    lines.push(`<span class="dot ready"></span>使用上传的 <strong>${esc(s.name || '')}</strong>`);
-    lines.push(`<span class="muted">${esc(s.files || '?')} 个文件，${esc(s.mb || '?')} MB · 添加于 ${esc(s.installed || '')}</span>`);
+    lines.push(`<span class="dot ready"></span>Using uploaded <strong>${esc(s.name || '')}</strong>`);
+    lines.push(`<span class="muted">${esc(s.files || '?')} files, ${esc(s.mb || '?')} MB · added ${esc(s.installed || '')}</span>`);
   } else {
-    lines.push('<span class="dot"></span>未添加：火焰图中只有内核函数名，用户态函数名无法解析');
+    lines.push('<span class="dot"></span>Not added: flame graphs show only kernel function names, user-space function names cannot be resolved');
   }
   for (const p of symfs.pending) {
-    const what = p.op === 'add' ? `添加 ${(p.meta && p.meta.name) || ''}（${fmtSize(p.meta && p.meta.size)}）` : '删除';
-    lines.push(`<span class="muted">排队中：${esc(what)}</span>`);
+    const what = p.op === 'add' ? `Add ${(p.meta && p.meta.name) || ''} (${fmtSize(p.meta && p.meta.size)})` : 'Delete';
+    lines.push(`<span class="muted">Queued: ${esc(what)}</span>`);
   }
   $('#symfs-info').innerHTML = lines.join('<br>');
   $('#symfs-info').classList.remove('muted');
 
-  // 上次操作的错误（下次操作开始时清除）
+  // Error of the last operation (cleared when the next operation starts)
   if (s.error) showSymfsMsg(s.error, 'error');
-  else if (!symfsBusy()) showSymfsMsg('', '');   // “后台正在解压”等提示在处理完成后清除
+  else if (!symfsBusy()) showSymfsMsg('', '');   // Hints such as "extracting in the background" are cleared when processing finishes
 
   const hasDir = s.state === 'ready' || symfs.pending.some((p) => p.op === 'add');
   $('#symfs-add').disabled = symfsUploading;
-  $('#symfs-add').textContent = s.state === 'ready' ? '替换' : '添加';
-  $('#symfs-del').disabled = symfsUploading || !hasDir || symfs.pending.some((p) => p.op === 'del') || s.busy === '正在删除';
+  $('#symfs-add').textContent = s.state === 'ready' ? 'Replace' : 'Add';
+  $('#symfs-del').disabled = symfsUploading || !hasDir || symfs.pending.some((p) => p.op === 'del') || s.busy === 'Deleting';
 }
 
 function addSymfs(file) {
   if (!file) return;
   if (!/\.syms\.tar\.gz$/i.test(file.name) &&
-      !confirm(`${file.name} 看起来不是符号表包（G4 编译生成的 <rootfs>.syms.tar.gz），仍要上传吗？`)) return;
+      !confirm(`${file.name} does not look like a symbol table package (<rootfs>.syms.tar.gz generated by the G4 build). Upload it anyway?`)) return;
   if (symfs.status.state === 'ready' &&
-      !confirm(`用 ${file.name} 替换当前的符号表（${symfs.status.name || ''}）？`)) return;
+      !confirm(`Replace the current symbol table (${symfs.status.name || ''}) with ${file.name}?`)) return;
   symfsUploading = true;
   showSymfsMsg('', '');
   renderSymfs();
   sendFile(`${API_SYMFS}?op=add&name=${encodeURIComponent(file.name)}`, file, '#symfs-progress', (ok, res) => {
     symfsUploading = false;
     $('#symfs-file').value = '';
-    if (ok) showSymfsMsg('上传完成，后台正在解压，完成后新任务会使用它。', 'ok');
-    else showSymfsMsg('上传失败：' + res, 'error');
+    if (ok) showSymfsMsg('Upload complete. Extracting in the background; new jobs will use it when done.', 'ok');
+    else showSymfsMsg('Upload failed: ' + res, 'error');
     loadJobs();
   });
 }
 
 async function deleteSymfs() {
-  if (!confirm('删除上传的符号表？之后的任务将无法解析用户态函数名。')) return;
+  if (!confirm('Delete the uploaded symbol table? Later jobs will not be able to resolve user-space function names.')) return;
   try {
     await api(`${API_SYMFS}?op=delete`, { method: 'POST' });
     showSymfsMsg('', '');
   } catch (e) {
-    showSymfsMsg('删除失败：' + e.message, 'error');
+    showSymfsMsg('Delete failed: ' + e.message, 'error');
   }
   loadJobs();
 }
 
-// ---------------- 任务列表 ----------------
+// ---------------- Job list ----------------
 
 function jobById(id) {
   return jobs.find((j) => j.id === id);
@@ -359,7 +359,7 @@ function outputsOf(job) {
 
 async function loadJobs() {
   clearTimeout(pollTimer);
-  // 页面在后台时不请求，回到前台（visibilitychange）立即刷新
+  // No requests while the page is in the background; refresh at once when it comes back to the foreground (visibilitychange)
   if (document.hidden) {
     pollTimer = setTimeout(loadJobs, 5000);
     return;
@@ -367,27 +367,27 @@ async function loadJobs() {
   try {
     const data = await api(`${API_JOBS}?op=list`, { cache: 'no-store' });
     jobs = data.jobs || [];
-    if (data.maxUploadMb) $('#limit').textContent = `最大 ${data.maxUploadMb} MB。`;
-    if (data.maxSymfsMb) $('#symfs-limit').textContent = `最大 ${data.maxSymfsMb} MB。`;
+    if (data.maxUploadMb) $('#limit').textContent = `Max ${data.maxUploadMb} MB.`;
+    if (data.maxSymfsMb) $('#symfs-limit').textContent = `Max ${data.maxSymfsMb} MB.`;
     if (data.symfs) symfs = { status: data.symfs.status || { state: 'none' }, pending: data.symfs.pending || [] };
     renderSymfs();
     renderJobs();
     $('#jobs-state').textContent = '';
     if (selectedId) renderDetail(false);
   } catch (e) {
-    $('#jobs-state').textContent = '加载失败：' + e.message;
+    $('#jobs-state').textContent = 'Load failed: ' + e.message;
   }
-  // 有排队或处理中的任务时 2 秒刷新一次，否则 30 秒
+  // Refresh every 2 s while jobs are queued or processing, otherwise every 30 s
   const busy = symfsBusy() || jobs.some((j) => ['queued', 'running'].includes(j.status && j.status.state));
   pollTimer = setTimeout(loadJobs, busy ? 2000 : 30000);
 }
 
 function renderJobs() {
   const box = $('#jobs');
-  // 清空：有可删除的任务（非处理中）时可用
+  // Clear: enabled when there are jobs that can be deleted (not processing)
   $('#clear-jobs').disabled = !jobs.some((j) => (j.status && j.status.state) !== 'running');
   if (!jobs.length) {
-    box.innerHTML = '<div class="muted pad">还没有任务，先上传一个数据包。</div>';
+    box.innerHTML = '<div class="muted pad">No jobs yet. Upload a data package first.</div>';
     return;
   }
   box.innerHTML = jobs.map((j) => {
@@ -398,13 +398,13 @@ function renderJobs() {
     return `<div class="job${j.id === selectedId ? ' selected' : ''}" data-id="${esc(j.id)}">
       <span class="name">${esc(m.name || j.id)}</span>
       <span class="badge ${st}">${STATE_TEXT[st] || st}</span>
-      <button type="button" class="job-del" title="${st === 'running' ? '处理中，完成后才能删除' : '删除该任务'}"${st === 'running' ? ' disabled' : ''}>删除</button>
+      <button type="button" class="job-del" title="${st === 'running' ? 'Processing, can be deleted when done' : 'Delete this job'}"${st === 'running' ? ' disabled' : ''}>Delete</button>
       <span class="sub">${esc(m.uploaded || '')} · ${fmtSize(m.size)}${type ? ' · ' + type : ''}${esc(step)}</span>
     </div>`;
   }).join('');
 }
 
-// ---------------- 详情 ----------------
+// ---------------- Details ----------------
 
 function defaultTab(job) {
   const outs = outputsOf(job);
@@ -417,7 +417,7 @@ function defaultTab(job) {
 
 function tabEnabled(job, tab) {
   const need = TAB_FILES[tab];
-  if (!need) return false;   // 未知的标签（链接中的旧标签名、缓存的旧页面）
+  if (!need) return false;   // Unknown tab (old tab name in a link, old cached page)
   return need.length === 0 || need.every((f) => outputsOf(job).includes(f));
 }
 
@@ -438,7 +438,7 @@ function renderDetail(force) {
   $('#detail-empty').hidden = !!job;
   $('#detail-body').hidden = !job;
   if (!job) {
-    if (selectedId && jobs.length) $('#detail-empty').textContent = '任务不存在（可能已被删除）。';
+    if (selectedId && jobs.length) $('#detail-empty').textContent = 'Job not found (it may have been deleted).';
     return;
   }
   const m = job.meta || {};
@@ -446,23 +446,23 @@ function renderDetail(force) {
   const st = s.state || 'queued';
 
   $('#d-name').textContent = m.name || job.id;
-  const platform = m.platform && m.platform !== 'auto' ? ` · 平台 ${m.platform.toUpperCase()}${m.platform === 'e3' ? ' ' + (m.variant || '') : ''}` : '';
-  $('#d-sub').innerHTML = `${esc(job.id)} · 上传于 ${esc(m.uploaded || '')} · ${fmtSize(m.size)}` +
+  const platform = m.platform && m.platform !== 'auto' ? ` · Platform ${m.platform.toUpperCase()}${m.platform === 'e3' ? ' ' + (m.variant || '') : ''}` : '';
+  $('#d-sub').innerHTML = `${esc(job.id)} · uploaded ${esc(m.uploaded || '')} · ${fmtSize(m.size)}` +
     `${s.type ? ' · ' + esc(TYPE_TEXT[s.type] || s.type) : ''}${esc(platform)}` +
-    `${s.symfs ? ' · 符号：' + esc(s.symfs) : ''}` +
-    `${s.finished ? ' · 完成于 ' + esc(s.finished) : ''}` +
-    ` · <button id="d-delete" type="button" class="danger"${st === 'running' ? ' disabled' : ''}>删除</button>`;
+    `${s.symfs ? ' · Symbols: ' + esc(s.symfs) : ''}` +
+    `${s.finished ? ' · finished ' + esc(s.finished) : ''}` +
+    ` · <button id="d-delete" type="button" class="danger"${st === 'running' ? ' disabled' : ''}>Delete</button>`;
   $('#d-delete').onclick = () => deleteJob(job.id);
 
   const badge = $('#d-state');
   badge.className = 'badge ' + st;
-  badge.textContent = (STATE_TEXT[st] || st) + (st === 'running' && s.step ? `：${s.step}` : '');
+  badge.textContent = (STATE_TEXT[st] || st) + (st === 'running' && s.step ? `: ${s.step}` : '');
 
   $('#d-error').hidden = !s.error;
-  $('#d-error').textContent = s.error ? '错误：' + s.error : '';
+  $('#d-error').textContent = s.error ? 'Error: ' + s.error : '';
   $('#d-warn').hidden = !s.warnings;
   $('#d-warn').textContent = s.warnings || '';
-  // 说明：不是问题，例如采集期间没有缺页所以没有内存火焰图
+  // Notes: not problems, e.g. no memory flame graph because there were no page faults during the capture
   $('#d-note').hidden = !s.notes;
   $('#d-note').textContent = s.notes || '';
 
@@ -473,7 +473,7 @@ function renderDetail(force) {
     a.classList.toggle('disabled', !tabEnabled(job, t));
   });
 
-  // 状态、步骤或结果变化时才重新加载标签页内容（处理日志在处理中时随轮询刷新）
+  // Reload the tab content only when the state, step or results change (the processing log refreshes with each poll while processing)
   const key = [job.id, currentTab, st, s.outputs || '', currentTab === 'log' ? s.updated : ''].join('|');
   if (force || key !== shownKey) {
     shownKey = key;
@@ -481,17 +481,17 @@ function renderDetail(force) {
   }
 }
 
-// 火焰图缩放：flamegraph.pl 生成的 SVG 宽度固定（1200），按比例设置根元素的 CSS 宽高（有 viewBox，内容随之缩放）。
-// 不改 width 属性：SVG 内的脚本用它计算点击放大，改了会错位。iframe 与页面同源，可以直接操作其中的文档。
-// 比例在切换任务、标签时保留：'fit' 为适应宽度，否则为数字
+// Flame graph zoom: the SVG generated by flamegraph.pl has a fixed width (1200); set the root element's CSS width/height by the scale (it has a viewBox, so the content scales with it).
+// Do not change the width attribute: the script inside the SVG uses it for click-to-zoom, and changing it misaligns. The iframe has the same origin as the page, so its document can be accessed directly.
+// The scale is kept when switching jobs or tabs: 'fit' means fit to width, otherwise a number
 const ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4];
 let flameZoom = 'fit';
-try { const z = localStorage.getItem('perfweb.flameZoom'); if (z) flameZoom = z === 'fit' ? 'fit' : (parseFloat(z) || 'fit'); } catch (e) { /* 无本地存储 */ }
+try { const z = localStorage.getItem('perfweb.flameZoom'); if (z) flameZoom = z === 'fit' ? 'fit' : (parseFloat(z) || 'fit'); } catch (e) { /* no local storage */ }
 
 function setupFlameZoom(body) {
   const frame = body.querySelector('.flame-frame');
   const level = body.querySelector('.zoom-level');
-  let base = null; // SVG 原始宽高
+  let base = null; // original SVG width/height
   let current = 1;
 
   const svgEl = () => {
@@ -502,7 +502,7 @@ function setupFlameZoom(body) {
   };
   const fitScale = () => {
     let w = frame.clientWidth;
-    // 高度超出显示区域时会有竖向滚动条，留出它的宽度
+    // When the height exceeds the view area there is a vertical scrollbar; leave room for its width
     if (base.h * (w / base.w) > frame.clientHeight) w -= 18;
     return Math.max(0.1, w / base.w);
   };
@@ -512,8 +512,8 @@ function setupFlameZoom(body) {
     current = flameZoom === 'fit' ? fitScale() : flameZoom;
     el.style.width = Math.round(base.w * current) + 'px';
     el.style.height = Math.round(base.h * current) + 'px';
-    level.textContent = Math.round(current * 100) + '%' + (flameZoom === 'fit' ? '（适应宽度）' : '');
-    try { localStorage.setItem('perfweb.flameZoom', String(flameZoom)); } catch (e) { /* 无本地存储 */ }
+    level.textContent = Math.round(current * 100) + '%' + (flameZoom === 'fit' ? ' (fit width)' : '');
+    try { localStorage.setItem('perfweb.flameZoom', String(flameZoom)); } catch (e) { /* no local storage */ }
   };
 
   const init = () => {
@@ -525,8 +525,8 @@ function setupFlameZoom(body) {
     apply();
   };
   frame.addEventListener('load', init);
-  // 已经加载完（缓存）时 load 可能已经错过
-  try { if (frame.contentDocument && frame.contentDocument.readyState === 'complete') init(); } catch (e) { /* 跨域 */ }
+  // If already loaded (cached), the load event may have been missed
+  try { if (frame.contentDocument && frame.contentDocument.readyState === 'complete') init(); } catch (e) { /* cross-origin */ }
   body.querySelector('.zoom-tools').addEventListener('click', (e) => {
     const b = e.target.closest('button[data-zoom]');
     if (!b || !base) return;
@@ -536,7 +536,7 @@ function setupFlameZoom(body) {
     else flameZoom = [...ZOOM_STEPS].reverse().find((z) => z < current - 0.001) || ZOOM_STEPS[0];
     apply();
   });
-  // 适应宽度时随窗口大小变化
+  // In fit-width mode, follow window size changes
   const ro = new ResizeObserver(() => { if (flameZoom === 'fit' && document.body.contains(frame)) apply(); });
   ro.observe(frame);
   const stop = new MutationObserver(() => { if (!document.body.contains(frame)) { ro.disconnect(); stop.disconnect(); } });
@@ -551,33 +551,33 @@ async function loadTab(job, tab) {
     if (tab === 'flame' || tab === 'memflame' || tab === 'offcpuflame') {
       const svg = { flame: 'flame.svg', memflame: 'flame_mem.svg', offcpuflame: 'flame_offcpu.svg' }[tab];
       const hint = {
-        flame: '宽度代表占用 CPU 的比例',
-        memflame: '每个样本是一次缺页（第一次写入一页新内存，4 KB），宽度代表新占用内存的多少；最上层多为 memset/memcpy，往下看是谁调用的',
-        offcpuflame: '宽度代表线程离开 CPU 的时间（微秒）：等锁、IO、事件、定时器，以及被抢占后等 CPU；空闲线程等事件也很宽，重点看锁（futex）、IO、缺页等不该等的位置。只统计带调用栈的切换（-C N 时每 N 次 1 次）',
+        flame: 'Width is the share of CPU time',
+        memflame: 'Each sample is one page fault (first write to a new memory page, 4 KB); width is the amount of newly used memory. The top frames are mostly memset/memcpy; look down to see who called them',
+        offcpuflame: 'Width is the time threads spent off CPU (us): waiting for locks, IO, events, timers, and for the CPU after preemption. Idle threads waiting for events are also wide; focus on places that should not wait, such as locks (futex), IO and page faults. Only switches with a call stack are counted (1 in every N with -C N)',
       }[tab];
       body.innerHTML = `<div class="tab-tools">
-          <span class="muted">点击函数放大，Ctrl+F 搜索；${hint}</span><span class="spacer"></span>
+          <span class="muted">Click a function to zoom in, Ctrl+F to search; ${hint}</span><span class="spacer"></span>
           <span class="zoom-tools">
-            <button type="button" data-zoom="out" title="缩小">−</button>
-            <span class="zoom-level" title="当前显示比例">100%</span>
-            <button type="button" data-zoom="in" title="放大">+</button>
-            <button type="button" data-zoom="fit" title="按显示区域宽度缩放">适应宽度</button>
+            <button type="button" data-zoom="out" title="Zoom out">−</button>
+            <span class="zoom-level" title="Current zoom level">100%</span>
+            <button type="button" data-zoom="in" title="Zoom in">+</button>
+            <button type="button" data-zoom="fit" title="Scale to the width of the view area">Fit width</button>
           </span>
-          <a href="${fileUrl(id, svg)}" target="_blank" rel="noopener"><button type="button">新窗口打开</button></a>
-          <a href="${fileUrl(id, svg, true)}"><button type="button">下载 SVG</button></a>
+          <a href="${fileUrl(id, svg)}" target="_blank" rel="noopener"><button type="button">Open in new window</button></a>
+          <a href="${fileUrl(id, svg, true)}"><button type="button">Download SVG</button></a>
         </div>
-        <iframe class="flame-frame" src="${fileUrl(id, svg)}" title="火焰图"></iframe>`;
+        <iframe class="flame-frame" src="${fileUrl(id, svg)}" title="Flame graph"></iframe>`;
       setupFlameZoom(body);
       return;
     }
     if (tab === 'perf' || tab === 'bottleneck' || tab === 'offcpu' || tab === 'except') {
       const name = { perf: 'perf_report.md', bottleneck: 'bottleneck_report.md', offcpu: 'offcpu_report.md',
         except: 'except_report.md' }[tab];
-      body.innerHTML = '<div class="muted">正在加载…</div>';
+      body.innerHTML = '<div class="muted">Loading...</div>';
       const text = await fetchText(fileUrl(id, name));
       if (!stillShown()) return;
       body.innerHTML = `<div class="tab-tools"><span class="spacer"></span>
-          <a href="${fileUrl(id, name, true)}"><button type="button">下载 ${name}</button></a></div>
+          <a href="${fileUrl(id, name, true)}"><button type="button">Download ${name}</button></a></div>
         <div class="md">${renderMarkdown(text)}</div>`;
       return;
     }
@@ -587,26 +587,26 @@ async function loadTab(job, tab) {
       body.innerHTML = `<pre class="log">${esc(text)}</pre>`;
       return;
     }
-    // 处理日志：worker.log + gen_flame.log（排队中的任务还没有日志）
+    // Processing log: worker.log + gen_flame.log (queued jobs have no log yet)
     const parts = [];
     for (const name of ['worker.log', 'gen_flame.log', 'gen_flame_mem.log', 'gen_flame_offcpu.log']) {
       try {
         parts.push(`<div class="log-title">${name}</div><pre class="log">${esc(await fetchText(fileUrl(id, name)))}</pre>`);
-      } catch (e) { /* 文件还不存在 */ }
+      } catch (e) { /* file does not exist yet */ }
     }
     if (!stillShown()) return;
     const st = job.status && job.status.state;
     body.innerHTML = parts.join('') ||
-      `<div class="muted">${st === 'queued' ? '任务排队中，等待后台处理…' : '没有日志。'}</div>`;
+      `<div class="muted">${st === 'queued' ? 'Job queued, waiting for background processing...' : 'No log.'}</div>`;
   } catch (e) {
-    if (stillShown()) body.innerHTML = `<div class="msg error">加载失败：${esc(e.message)}</div>`;
+    if (stillShown()) body.innerHTML = `<div class="msg error">Load failed: ${esc(e.message)}</div>`;
   }
 }
 
 async function deleteJob(id) {
   const job = jobById(id);
   const name = (job && job.meta && job.meta.name) || id;
-  if (!confirm(`删除任务 ${name} 及其全部结果？`)) return;
+  if (!confirm(`Delete job ${name} and all its results?`)) return;
   try {
     await api(API_JOBS, {
       method: 'POST',
@@ -616,21 +616,21 @@ async function deleteJob(id) {
     if (selectedId === id) clearSelection();
     loadJobs();
   } catch (e) {
-    alert('删除失败：' + e.message);
+    alert('Delete failed: ' + e.message);
   }
 }
 
 function clearSelection() {
   selectedId = null;
   history.replaceState(null, '', '#');
-  $('#detail-empty').textContent = '在左侧选择一个任务查看火焰图和报告。';
+  $('#detail-empty').textContent = 'Select a job on the left to view its flame graphs and reports.';
 }
 
 async function clearJobs() {
   const n = jobs.filter((j) => (j.status && j.status.state) !== 'running').length;
   const running = jobs.length - n;
-  if (!confirm(`删除全部 ${n} 个任务及其结果（包括排队中的）？` +
-      (running ? `\n正在处理的 ${running} 个任务不会删除。` : ''))) return;
+  if (!confirm(`Delete all ${n} jobs and their results (including queued ones)?` +
+      (running ? `\n${running} jobs being processed will not be deleted.` : ''))) return;
   try {
     const r = await api(API_JOBS, {
       method: 'POST',
@@ -639,31 +639,31 @@ async function clearJobs() {
     });
     const sel = jobById(selectedId);
     if (sel && (sel.status && sel.status.state) !== 'running') clearSelection();
-    let msg = `已删除 ${r.deleted} 个任务`;
-    if (r.running) msg += `，${r.running} 个正在处理的任务保留`;
-    if (r.failed) msg += `，${r.failed} 个删除失败（可能刚开始处理），请稍后再试`;
+    let msg = `Deleted ${r.deleted} jobs`;
+    if (r.running) msg += `, kept ${r.running} jobs being processed`;
+    if (r.failed) msg += `, ${r.failed} could not be deleted (processing may have just started), try again later`;
     $('#jobs-state').textContent = msg;
     await loadJobs();
     $('#jobs-state').textContent = msg;
   } catch (e) {
-    alert('清空失败：' + e.message);
+    alert('Clear failed: ' + e.message);
   }
 }
 
-// ---------------- 初始化 ----------------
+// ---------------- Initialization ----------------
 
-// 版本信息（version.json：version、author，安装时加上 build）
+// Version info (version.json: version, author; build is added at install time)
 async function loadVersion() {
   try {
     const resp = await fetch('version.json', { cache: 'no-store' });
     if (!resp.ok) return;
     const v = await resp.json();
     const parts = [];
-    if (v.version) parts.push('版本 ' + v.version);
-    if (v.build) parts.push('安装于 ' + v.build);
-    if (v.author) parts.push('作者 ' + v.author);
+    if (v.version) parts.push('Version ' + v.version);
+    if (v.build) parts.push('installed ' + v.build);
+    if (v.author) parts.push('author ' + v.author);
     $('#version').textContent = parts.join(' · ');
-  } catch (e) { /* 没有版本信息时不显示 */ }
+  } catch (e) { /* show nothing when there is no version info */ }
 }
 
 function init() {
@@ -710,7 +710,7 @@ function init() {
   });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) loadJobs(); });
 
-  // #job=<id>&tab=<标签>：刷新页面或分享链接时恢复
+  // #job=<id>&tab=<tab>: restored on page reload or from a shared link
   const params = new URLSearchParams(location.hash.slice(1));
   if (params.get('job')) {
     selectedId = params.get('job');

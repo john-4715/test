@@ -1,15 +1,15 @@
 #!/bin/sh
-# install.sh - 把 perf 火焰图分析网页部署到 lighttpd，并安装后台 worker
+# install.sh - deploy the perf flame graph analysis web page to lighttpd and install the background worker
 #
-# 用法：sudo ./install.sh            安装/更新
-#       sudo ./install.sh uninstall  卸载（保留数据目录中的任务）
-#       sudo ./install.sh purge      卸载并删除数据目录
+# Usage: sudo ./install.sh            install/update
+#       sudo ./install.sh uninstall  uninstall (keeps the jobs in the data directory)
+#       sudo ./install.sh purge      uninstall and delete the data directory
 #
-# 部署位置：
-#   /var/www/html/perf                      网页和 CGI（lighttpd 以 www-data 运行，读不到 /home 下的文件）
-#   /var/lib/perf-web/{tmp,incoming,jobs,symfs}  上传文件、任务结果、上传的符号表（cgi-src/Makefile 的 DATA_DIR）
-#   /usr/local/lib/perf-web/                worker 脚本
-#   /etc/perf-web/perf-web.conf             worker 配置（perfAnalyzer、FlameGraph、符号表路径）
+# Locations:
+#   /var/www/html/perf                      web page and CGI (lighttpd runs as www-data and cannot read files under /home)
+#   /var/lib/perf-web/{tmp,incoming,jobs,symfs}  uploaded files, job results, uploaded symbol table (DATA_DIR in cgi-src/Makefile)
+#   /usr/local/lib/perf-web/                worker script
+#   /etc/perf-web/perf-web.conf             worker configuration (perfAnalyzer, FlameGraph, symbol table paths)
 #   /etc/systemd/system/perf-web-worker.{path,service}
 #   /etc/lighttpd/conf-available/20-perf-web.conf
 
@@ -26,25 +26,25 @@ PATH_UNIT=perf-web-worker.path
 SERVICE_UNIT=perf-web-worker.service
 
 if [ "$(id -u)" -ne 0 ]; then
-    echo "请用 root 运行：sudo $0 $*"
+    echo "Please run as root: sudo $0 $*"
     exit 1
 fi
 
-# worker 以调用 sudo 的用户身份运行，才能访问其主目录下的 perfAnalyzer 等工具
+# The worker runs as the user who called sudo, so it can access perfAnalyzer and other tools in that user's home directory
 WORKER_USER=${SUDO_USER:-hejr}
 case "$WORKER_USER" in
-    root|"") echo "请用普通用户通过 sudo 运行（worker 需要以该用户身份访问 perfAnalyzer）"; exit 1 ;;
-    *[!A-Za-z0-9._-]*) echo "用户名格式不支持：$WORKER_USER"; exit 1 ;;
+    root|"") echo "Please run through sudo as a normal user (the worker needs to access perfAnalyzer as that user)"; exit 1 ;;
+    *[!A-Za-z0-9._-]*) echo "Unsupported user name format: $WORKER_USER"; exit 1 ;;
 esac
 
 mkvar() { make -s -C "$SRC_DIR/cgi-src" "print-$1"; }
 DATA_DIR=$(mkvar DATA_DIR)
 case "$DATA_DIR" in
     /*) ;;
-    *) echo "DATA_DIR 必须是绝对路径：$DATA_DIR"; exit 1 ;;
+    *) echo "DATA_DIR must be an absolute path: $DATA_DIR"; exit 1 ;;
 esac
 case "$DATA_DIR" in
-    *[!A-Za-z0-9/._-]*|/) echo "DATA_DIR 只能包含字母、数字和 /._-：$DATA_DIR"; exit 1 ;;
+    *[!A-Za-z0-9/._-]*|/) echo "DATA_DIR may only contain letters, digits and /._-: $DATA_DIR"; exit 1 ;;
 esac
 
 if [ "$1" = "uninstall" ] || [ "$1" = "purge" ]; then
@@ -58,25 +58,25 @@ if [ "$1" = "uninstall" ] || [ "$1" = "purge" ]; then
     systemctl restart lighttpd
     if [ "$1" = "purge" ]; then
         rm -rf "$DATA_DIR"
-        echo "已卸载并删除数据目录 $DATA_DIR"
+        echo "Uninstalled and deleted the data directory $DATA_DIR"
     else
-        echo "已卸载。数据目录 $DATA_DIR 保留（删除请用：sudo $0 purge）；mod_cgi 保持启用"
+        echo "Uninstalled. Data directory $DATA_DIR kept (to delete it: sudo $0 purge); mod_cgi stays enabled"
     fi
     exit 0
 fi
 
-echo "[1/7] 编译 C++ 后端（cgi-src）"
-# 用原来的普通用户编译，避免在源码目录里生成 root 所有的文件
+echo "[1/7] Build the C++ backend (cgi-src)"
+# Build as the original normal user, so no root-owned files are created in the source directory
 sudo -u "$WORKER_USER" make -C "$SRC_DIR/cgi-src"
 
-echo "[2/7] 复制网页文件到 $DEST"
+echo "[2/7] Copy the web files to $DEST"
 mkdir -p "$DEST"
 rm -rf "$DEST/cgi-bin"
 cp -r "$SRC_DIR/www/." "$DEST/"
-# app.js、style.css 加上版本参数：更新后浏览器不会继续用缓存的旧文件（旧 app.js 配新 index.html 会出错）
+# Add a version parameter to app.js and style.css: after an update the browser does not keep using the cached old files (an old app.js with a new index.html breaks)
 ver=$(cat "$DEST/app.js" "$DEST/style.css" | md5sum | cut -c1-8)
 sed -i -e "s|src=\"app.js[^\"]*\"|src=\"app.js?v=$ver\"|" -e "s|href=\"style.css[^\"]*\"|href=\"style.css?v=$ver\"|" "$DEST/index.html"
-# version.json 加上安装日期，网页右上角显示“版本 x · 安装于 日期 · 作者 x”
+# Add the install date to version.json; the top right of the web page shows "Version x · Installed on date · Author x"
 if [ -f "$DEST/version.json" ]; then
     sed -i "s|^}$|  ,\"build\": \"$(date '+%Y-%m-%d')\"\n}|" "$DEST/version.json"
 fi
@@ -85,38 +85,41 @@ find "$DEST" -type d -exec chmod 755 {} +
 find "$DEST" -type f -exec chmod 644 {} +
 chmod 755 "$DEST"/cgi-bin/*.cgi
 
-echo "[3/7] 创建数据目录 $DATA_DIR"
-# 属主 www-data，setgid + 组可写：CGI（www-data）和 worker（$WORKER_USER，附加 www-data 组）都能读写
+echo "[3/7] Create the data directory $DATA_DIR"
+# Owner www-data, setgid + group-writable: both the CGI (www-data) and the worker ($WORKER_USER, with the extra www-data group) can read and write
 for d in "$DATA_DIR" "$DATA_DIR/tmp" "$DATA_DIR/incoming" "$DATA_DIR/jobs" "$DATA_DIR/symfs"; do
     mkdir -p "$d"
     chown www-data:www-data "$d"
     chmod 2775 "$d"
 done
 
-echo "[4/7] 安装 worker 到 $LIB_DIR，配置 $WORKER_CONF"
+echo "[4/7] Install the worker to $LIB_DIR, configuration $WORKER_CONF"
 install -D -m 755 "$SRC_DIR/worker/perf-web-worker.sh" "$LIB_DIR/perf-web-worker.sh"
 mkdir -p "$ETC_DIR"
 if [ -f "$WORKER_CONF" ]; then
-    # 保留现有配置，只同步数据目录
+    # Keep the existing configuration, only sync the data directory
     sed -i "s|^DATA_DIR=.*|DATA_DIR=$DATA_DIR|" "$WORKER_CONF"
-    echo "      保留现有配置（新版默认配置见 $SRC_DIR/worker/perf-web.conf）"
+    echo "      Kept the existing configuration (the new default configuration is in $SRC_DIR/worker/perf-web.conf)"
 else
     sed "s|^DATA_DIR=.*|DATA_DIR=$DATA_DIR|" "$SRC_DIR/worker/perf-web.conf" > "$WORKER_CONF"
 fi
 chmod 644 "$WORKER_CONF"
 
-# 检查 worker 需要的工具（以 worker 用户身份检查，确认它有权限访问）
+# Check the tools the worker needs (checked as the worker user, to confirm it has access)
 # shellcheck disable=SC1090
 . "$WORKER_CONF"
 GEN_FLAME=${GEN_FLAME:-$ANALYZER_DIR/script/gen_flame.sh}
 for f in "$GEN_FLAME" "$FLAMEGRAPH/flamegraph.pl"; do
-    sudo -u "$WORKER_USER" test -x "$f" || echo "      警告：$WORKER_USER 无法执行 $f，请修改 $WORKER_CONF"
+    sudo -u "$WORKER_USER" test -x "$f" || echo "      WARNING: $WORKER_USER cannot execute $f, please edit $WORKER_CONF"
 done
-# 旧版配置中的 G4_DIR（网页不再使用工程中的符号目录，只用上传的符号表）
-grep -q '^G4_DIR=' "$WORKER_CONF" && sed -i '/^# 工程根目录：gen_flame.sh 在其下按平台选择/d; /^G4_DIR=/d' "$WORKER_CONF"
-command -v perf > /dev/null 2>&1 || echo "      警告：找不到 perf，火焰图将无法生成（apt install linux-tools-generic）"
+# G4_DIR from old configurations (the web page no longer uses the project's symbol directory, only the uploaded symbol table).
+# OLD_G4_COMMENT is the start of the Chinese comment line that older versions wrote above G4_DIR
+# into the installed configuration, as UTF-8 bytes ("# project root directory").
+OLD_G4_COMMENT=$(printf '# \345\267\245\347\250\213\346\240\271\347\233\256\345\275\225')
+grep -q '^G4_DIR=' "$WORKER_CONF" && sed -i "/^$OLD_G4_COMMENT/d; /^G4_DIR=/d" "$WORKER_CONF"
+command -v perf > /dev/null 2>&1 || echo "      WARNING: perf not found, flame graphs cannot be generated (apt install linux-tools-generic)"
 
-echo "[5/7] 安装 systemd 单元（worker 以 $WORKER_USER 身份运行）"
+echo "[5/7] Install the systemd units (the worker runs as $WORKER_USER)"
 for unit in "$PATH_UNIT" "$SERVICE_UNIT"; do
     sed -e "s|@DATA_DIR@|$DATA_DIR|g" -e "s|@WORKER_USER@|$WORKER_USER|g" \
         "$SRC_DIR/systemd/$unit" > "/etc/systemd/system/$unit"
@@ -125,14 +128,14 @@ done
 systemctl daemon-reload
 systemctl enable --now "$PATH_UNIT"
 
-echo "[6/7] 安装并启用 lighttpd 配置 $LIGHTTPD_CONF"
+echo "[6/7] Install and enable the lighttpd configuration $LIGHTTPD_CONF"
 cp "$SRC_DIR/lighttpd/$CONF_NAME" "$LIGHTTPD_CONF"
-lighty-enable-mod cgi perf-web || true   # 已启用时返回非 0，忽略
+lighty-enable-mod cgi perf-web || true   # returns non-zero when already enabled, ignore
 
-echo "[7/7] 检查配置并重启 lighttpd"
+echo "[7/7] Check the configuration and restart lighttpd"
 lighttpd -tt -f /etc/lighttpd/lighttpd.conf
 systemctl restart lighttpd
 
 echo
-echo "安装完成，请访问：http://$(hostname -I | awk '{print $1}')/perf/"
-echo "后台处理日志：journalctl -u $SERVICE_UNIT -f"
+echo "Installation complete, open: http://$(hostname -I | awk '{print $1}')/perf/"
+echo "Background processing log: journalctl -u $SERVICE_UNIT -f"

@@ -104,7 +104,7 @@ Frame InputParser::parseFrameLine(const string& line)
 
 InputParser::InputParser(const Options& opt, Symbolizer* sym) : opt_(opt), sym_(sym)
 {
-	// --maps-threads：每个文件每行第一列是线程号
+	// --maps-threads: the first column of each line of each file is the thread ID
 	string files = opt.mapsThreads;
 	size_t p = 0;
 	while (p <= files.size() && !files.empty())
@@ -154,7 +154,7 @@ void InputParser::addStack(Dataset& ds, const string& comm, vector<Frame>& leafF
 	ds.stacks.push_back(std::move(st));
 }
 
-// 行首 "comm [pid/]tid [cpu] time:" 中的线程号和时间（秒）；不是这种格式时返回 false
+// Thread ID and time (s) in the line start "comm [pid/]tid [cpu] time:"; returns false when the line is not in this format
 static bool headTidTime(const vector<string>& tok, int ts, int& tid, double& t)
 {
 	if (ts < 1)
@@ -172,9 +172,9 @@ static bool headTidTime(const vector<string>& tok, int ts, int& tid, double& t)
 	return true;
 }
 
-// --watch：全量采集只统计 Target Process 列表中的进程（PerfMonitor 的 raw/watch.txt，见 BnCollect.cpp watchSnapshot）
-//   L 名字：列表中的进程名；W pid：列表中的进程及其子进程；K pid：内核线程
-// 采集中启动的进程由 PERF_RECORD_FORK 的父进程判断，被 SSWatchdog 重新启动的进程由 exec 后的进程名判断
+// --watch: a system-wide capture only counts the processes in the Target Process list (PerfMonitor's raw/watch.txt, see watchSnapshot in BnCollect.cpp)
+//   L name: process name in the list; W pid: a process in the list and its child processes; K pid: kernel thread
+// Processes started during the capture are judged by the parent process of PERF_RECORD_FORK, processes restarted by SSWatchdog by the process name after exec
 class WatchFilter
 {
   public:
@@ -201,7 +201,7 @@ class WatchFilter
 	}
 	const vector<string>& names() const { return names_; }
 
-	// "... PERF_RECORD_FORK(pid:tid):(ppid:ptid)"：新进程的父进程（perf 开始时为已有的线程合成的记录也有）
+	// "... PERF_RECORD_FORK(pid:tid):(ppid:ptid)": parent process of the new process (the records perf synthesizes for existing threads at start have it too)
 	void fork(const string& l)
 	{
 		size_t p = l.find("PERF_RECORD_FORK(");
@@ -213,7 +213,7 @@ class WatchFilter
 			memo_.erase(cp);
 		}
 	}
-	// "... PERF_RECORD_COMM[ exec]: name:pid/tid"：进程名（主线程的名字）
+	// "... PERF_RECORD_COMM[ exec]: name:pid/tid": process name (name of the main thread)
 	void comm(const string& l)
 	{
 		size_t c = l.find(": ", l.find("PERF_RECORD_COMM"));
@@ -230,12 +230,12 @@ class WatchFilter
 			memo_.erase(pid);
 		}
 	}
-	// 进程是否计入：列表中的进程（名字前 15 个字符，与 comm 一样）及其子孙进程、内核线程（idle 的 pid 0 样本在调用处单独计数、不计入）
+	// Whether a process is counted: processes in the list (first 15 characters of the name, as in comm), their descendants, and kernel threads (pid 0 idle samples are counted separately by the caller, not included)
 	bool keep(int pid, int depth = 0)
 	{
 		if (pids_.count(pid) || (pid <= 0 && depth == 0))
 			return true;
-		if (pid <= 1) // init 和它的父进程 0 不算：被 init / SSWatchdog 启动不说明在列表中
+		if (pid <= 1) // init and its parent 0 do not count: being started by init / SSWatchdog does not mean it is in the list
 			return false;
 		auto m = memo_.find(pid);
 		if (m != memo_.end())
@@ -275,8 +275,8 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 	int curPid = -1;
 	double period = 0;
 
-	// off-CPU 模式：上下文切换样本（切出时记录调用栈）和同一次切换的 PERF_RECORD_SWITCH OUT 时间相同，
-	// 到该线程下一条 IN 记录为止就是这次离开 CPU 的时长；没有样本的切换（-c N）不计入
+	// Off-CPU mode: a context switch sample (call stack recorded at switch out) has the same time as the PERF_RECORD_SWITCH OUT of the same switch;
+	// the time until the next IN record of that thread is how long it was off the CPU this time; switches without a sample (-c N) are not counted
 	const double PAIR_SEC = 0.002;
 	struct Pending
 	{
@@ -284,24 +284,24 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 		vector<Frame> frames;
 		double t = -1;
 	};
-	unordered_map<int, Pending> sampleOf;   // 线程 -> 还没对上切换记录的样本
-	unordered_map<int, Pending> outOf;      // 线程 -> 已切出、带调用栈的样本（t = 切出时间）
-	unordered_map<int, double> outAt;       // 线程 -> 切出时间（没有调用栈的切换也记录）
+	unordered_map<int, Pending> sampleOf;   // Thread -> sample not yet matched to a switch record
+	unordered_map<int, Pending> outOf;      // Thread -> switched-out sample with a call stack (t = switch out time)
+	unordered_map<int, double> outAt;       // Thread -> switch out time (also recorded for switches without a call stack)
 	int curTid = -1;
 	double curT = 0, lastT = 0;
 
-	// --children：被采集进程 fork 出的子进程（system/popen 启动的 sh、cp 等）。
-	// 子进程的调用栈多是动态链接器加载程序，意义不大，按“启动它的线程;child process: 命令链;exec 命令”合并
+	// --children: child processes forked by the captured processes (sh, cp, etc. started by system/popen).
+	// Their call stacks are mostly the dynamic linker loading the program and say little, so they are merged into "launching thread;child process: command chain;exec command"
 	struct Child
 	{
-		string parent;			  // 启动它的线程名（嵌套时为最初的那个线程）
-		vector<string> chain;	  // 依次 exec 的程序名
-		map<string, double> phase; // 阶段（exec 的程序 / fork 后 exec 前）-> 样本数
+		string parent;			  // Name of the launching thread (the original thread when nested)
+		vector<string> chain;	  // Programs exec'd in order
+		map<string, double> phase; // Phase (exec'd program / after fork before exec) -> samples
 	};
 	vector<Child> kids;
-	unordered_map<int, int> kidOfPid;	 // 进程号 -> kids 下标（进程号复用时指向最新的）
-	unordered_map<int, int> pidOfTid;	 // 线程号 -> 进程号（FORK/COMM 事件得到）
-	unordered_map<int, string> commOfTid; // 线程号 -> 线程名
+	unordered_map<int, int> kidOfPid;	 // Process ID -> index in kids (points to the newest one when the process ID is reused)
+	unordered_map<int, int> pidOfTid;	 // Thread ID -> process ID (from FORK/COMM events)
+	unordered_map<int, string> commOfTid; // Thread ID -> thread name
 	auto kidOf = [&](int tid, int pid) -> Child*
 	{
 		if (pid < 0)
@@ -312,7 +312,7 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 		auto k = kidOfPid.find(pid);
 		return k == kidOfPid.end() ? nullptr : &kids[k->second];
 	};
-	// "name:pid/tid"（COMM 事件末尾）
+	// "name:pid/tid" (end of a COMM event)
 	auto parseNamePidTid = [](const string& t, string& name, int& pid, int& tid)
 	{
 		size_t c = t.rfind(':'), sl = t.rfind('/');
@@ -333,7 +333,7 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 				return;
 			ds.childrenTracked = true;
 			pidOfTid[ct] = cp;
-			// perf 开始时为已有的线程合成的 FORK 记录时间为 0：不是采集中启动的子进程（全量采集时每个进程都有一条）
+			// FORK records synthesized by perf for existing threads at start have time 0: not a child process started during the capture (a system-wide capture has one per process)
 			vector<string> tk = splitWs(l.substr(0, p));
 			int tsi = -1, ftid = 0;
 			double ft = 0;
@@ -344,11 +344,11 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 					break;
 				}
 			if (headTidTime(tk, tsi, ftid, ft) && ft == 0 && cp != pp)
-				return;   // 进程名由随后的（合成的）COMM 记录给出
+				return;   // The process name comes from the following (synthesized) COMM record
 			if (cp != pp && (pp == 2 || (ds.watchOn && !watch.keep(pp))))
-				return;   // kthreadd 创建的内核线程不是命令；--watch：其他进程启动的命令不统计
+				return;   // Kernel threads created by kthreadd are not commands; --watch: commands started by other processes are not counted
 			if (cp == pp)
-			{ // 新线程
+			{ // New thread
 				auto c = commOfTid.find(pt);
 				if (c != commOfTid.end())
 					commOfTid[ct] = c->second;
@@ -356,7 +356,7 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 			}
 			Child k;
 			if (Child* par = kidOf(pt, pp))
-			{ // 子进程再 fork：沿用最初的线程和已有的命令链
+			{ // The child process forks again: keep the original thread and the existing command chain
 				k.parent = par->parent;
 				k.chain = par->chain;
 			}
@@ -366,7 +366,7 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 				if (c != commOfTid.end())
 					k.parent = c->second;
 				else
-				{ // 行首是父线程名
+				{ // The line starts with the parent thread name
 					size_t e = l.find_first_not_of(" \t");
 					vector<string> tok = splitWs(l.substr(e == string::npos ? 0 : e));
 					k.parent = tok.empty() ? "[unknown-comm]" : tok[0];
@@ -399,7 +399,7 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 		{
 			auto o = outAt.find(curTid);
 			if (o != outAt.end() && !outOf.count(curTid) && fabs(curT - o->second) <= PAIR_SEC)
-				outOf[curTid] = Pending{ comm, frames, o->second };   // 切换记录在样本之前
+				outOf[curTid] = Pending{ comm, frames, o->second };   // The switch record comes before the sample
 			else
 				sampleOf[curTid] = Pending{ comm, frames, curT };
 		}
@@ -467,8 +467,8 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 			if (inSample)
 			{
 				Frame fr = parseFrameLine(line);
-				// 库为 [unknown]：perf record 读取目标进程 maps 超时，没有共享库的映射记录。
-				// 按地址在 --maps 的映射中找到所在的库（只用于目标进程的线程，见 --maps-threads）
+				// Library is [unknown]: perf record timed out reading the target process maps, there are no mapping records for the shared libraries.
+				// Find the library containing the address in the --maps mappings (only for threads of the target process, see --maps-threads)
 				if (sym_ && !fr.kernel && fr.ip && (fr.dso.empty() || fr.dso == "[unknown]") && !opt_.mapsFile.empty() &&
 					(mapsTids_.empty() || mapsTids_.count(curTid)))
 				{
@@ -481,10 +481,10 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 						ds.elf.mapsFixed++;
 					}
 				}
-				// perf 未解析出函数名的用户态帧：用 ELF 符号表解析
+				// User space frame whose function name perf did not resolve: resolve it with the ELF symbol table
 				if (sym_ && !fr.kernel && !fr.dso.empty() && fr.dso[0] == '/' && isUnresolved(fr.name) &&
 					!startsWith(baseName(fr.dso), "perf-"))
-				{ // /tmp/perf-N.map 是 JIT 符号文件，不是 ELF
+				{ // /tmp/perf-N.map is a JIT symbol file, not an ELF
 					string resolved;
 					uint64_t vaddr = 0;
 					if (sym_->resolve(fr.ip, fr.dso, curPid, resolved))
@@ -493,7 +493,7 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 					}
 					else if (opt_.addrMode && sym_->toVaddr(fr.ip, fr.dso, curPid, vaddr))
 					{
-						// 地址模式：文件名+0x链接地址，之后可用 --resolve-addrs 或 addr2line 换算成函数名
+						// Address mode: file name+0xlink address, can later be converted to a function name with --resolve-addrs or addr2line
 						ostringstream os;
 						os << baseName(fr.dso) << "+0x" << hex << vaddr;
 						fr.name = os.str();
@@ -505,7 +505,7 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 			}
 			continue;
 		}
-		// 非样本事件（--show-mmap-events 输出的 MMAP，以及 COMM/FORK/EXIT 等）
+		// Non-sample events (MMAP from --show-mmap-events, and COMM/FORK/EXIT etc.)
 		if (line.find("PERF_RECORD_") != string::npos)
 		{
 			flush();
@@ -522,7 +522,7 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 				sym_->parseMmapLine(line);
 			continue;
 		}
-		// 样本头：comm pid[/tid] [cpu] time: [period] event:
+		// Sample header: comm pid[/tid] [cpu] time: [period] event:
 		flush();
 		vector<string> tok = splitWs(line);
 		int ts = -1;
@@ -540,7 +540,7 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 		if (pidIdx < 0 || !isPidTok(tok[pidIdx]))
 			continue;
 		{
-			// "pid/tid" 可得到 pid；只有 tid 时 pid 未知
+			// "pid/tid" gives the pid; with only tid the pid is unknown
 			const string& pt = tok[pidIdx];
 			size_t slash = pt.find('/');
 			curPid = slash == string::npos ? -1 : atoi(pt.substr(0, slash).c_str());
@@ -556,12 +556,12 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 				ds.watchNoPid++;
 			else if (curPid == 0)
 			{
-				ds.watchIdle += 1; // swapper：CPU 空闲（idle 任务），不是进程，不计入
+				ds.watchIdle += 1; // swapper: CPU idle (idle task), not a process, not counted
 				continue;
 			}
 			else if (!watch.keep(curPid))
 			{
-				ds.watchSkipped += 1; // 其他进程的样本：不计入（帧行因 inSample 为 false 被跳过）
+				ds.watchSkipped += 1; // Samples of other processes: not counted (frame lines are skipped because inSample is false)
 				continue;
 			}
 		}
@@ -590,7 +590,7 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 		inSample = true;
 	}
 	flush();
-	// 子进程：每个进程一条“父线程;child process: 命令链;阶段”，同样的命令链在折叠栈中自然合并
+	// Child processes: one "parent thread;child process: command chain;phase" per process, identical command chains merge naturally in the folded stacks
 	for (auto& k : kids)
 	{
 		string chain;
@@ -611,10 +611,10 @@ bool InputParser::parsePerfScript(istream& in, Dataset& ds) const
 	}
 	if (opt_.offcpu)
 	{
-		// 采集结束时还没回到 CPU 的线程：算到最后一条记录为止
+		// Threads not back on the CPU when the capture ends: count up to the last record
 		for (auto& o : outOf)
 			addStack(ds, o.second.comm, o.second.frames, (lastT - o.second.t) * 1e6);
-		ds.event = "context-switches（off-CPU 时间，微秒）";
+		ds.event = "context-switches (off-CPU time, us)";
 	}
 	if (contains(ds.event, "cpu-clock") || contains(ds.event, "task-clock"))
 		ds.periodIsNs = true;
@@ -690,7 +690,7 @@ bool InputParser::parseFolded(istream& in, Dataset& ds) const
 	if (raws.empty())
 		return false;
 
-	// 自动识别计数单位：stackcollapse 新版本会累加 period（cpu-clock 为纳秒）
+	// Detect the count unit automatically: newer stackcollapse versions add up the period (ns for cpu-clock)
 	double mn = 1e300;
 	for (auto& r : raws)
 		if (r.cnt > 0)
@@ -720,9 +720,9 @@ bool InputParser::parseFolded(istream& in, Dataset& ds) const
 	if (unit > 1)
 	{
 		ds.periodIsNs = true;
-		ds.event = "cpu-clock（由计数单位推断，每样本 " + numStr(unit) + " ns）";
+		ds.event = "cpu-clock (inferred from the count unit, " + numStr(unit) + " ns per sample)";
 	}
-	ds.inputFormat = "折叠栈";
+	ds.inputFormat = "folded stacks";
 	return !ds.stacks.empty();
 }
 

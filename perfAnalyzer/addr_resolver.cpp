@@ -17,11 +17,11 @@ int resolveAddrList(const Options& opt)
 	ifstream in(opt.resolveAddrs);
 	if (!in)
 	{
-		cerr << "无法打开地址清单: " << opt.resolveAddrs << "\n";
+		cerr << "Cannot open the address list: " << opt.resolveAddrs << "\n";
 		return 1;
 	}
 	if (opt.symfs.empty())
-		cerr << "提示：没有指定 --symfs，将按清单中的原始路径读取文件\n";
+		cerr << "Note: --symfs not given, files are read from the original paths in the list\n";
 
 	struct Row
 	{
@@ -40,9 +40,16 @@ int resolveAddrList(const Options& opt)
 			continue;
 		if (line[0] == '#')
 		{
-			size_t p = line.find("总样本数");
+			// Header "total samples N"; also accept the Chinese key of address lists written by older versions
+			string key = "total samples";
+			size_t p = line.find(key);
+			if (p == string::npos)
+			{
+				key = "\xe6\x80\xbb\xe6\xa0\xb7\xe6\x9c\xac\xe6\x95\xb0";	// the old Chinese key, as UTF-8 bytes
+				p = line.find(key);
+			}
 			if (p != string::npos)
-				total = atof(line.substr(p + string("总样本数").size()).c_str());
+				total = atof(line.substr(p + key.size()).c_str());
 			continue;
 		}
 		istringstream is(line);
@@ -64,7 +71,7 @@ int resolveAddrList(const Options& opt)
 	}
 	if (rows.empty())
 	{
-		cerr << "地址清单中没有有效记录\n";
+		cerr << "No valid records in the address list\n";
 		return 1;
 	}
 	if (total <= 0)
@@ -75,30 +82,30 @@ int resolveAddrList(const Options& opt)
 	for (auto& r : rows)
 		okCount += r.ok;
 
-	cout << "# 地址清单解析结果\n\n";
-	cout << "- 地址清单：" << opt.resolveAddrs << "\n";
-	cout << "- 符号目录：" << (opt.symfs.empty() ? "（未指定）" : opt.symfs) << "\n";
-	cout << "- 解析成功 " << okCount << " / " << rows.size() << " 个地址，总样本数 " << numStr(total) << "\n";
+	cout << "# Address list resolution result\n\n";
+	cout << "- Address list: " << opt.resolveAddrs << "\n";
+	cout << "- Symbol directory: " << (opt.symfs.empty() ? "(not given)" : opt.symfs) << "\n";
+	cout << "- Resolved " << okCount << " / " << rows.size() << " addresses, total samples " << numStr(total) << "\n";
 	auto bad = sym.filesUnreadable();
 	if (!bad.empty())
 	{
-		cout << "- 无法打开的文件（检查 --symfs 是否正确）：";
+		cout << "- Files that cannot be opened (check that --symfs is correct): ";
 		for (size_t i = 0; i < bad.size(); i++)
-			cout << (i ? "、" : "") << bad[i];
+			cout << (i ? ", " : "") << bad[i];
 		cout << "\n";
 	}
 	auto dyn = sym.filesOnlyDynsym();
 	if (!dyn.empty())
 	{
-		cout << "- 只有动态符号表的文件（内部函数可能解析成相邻的导出函数，需用未 strip 的版本）：";
+		cout << "- Files with only the dynamic symbol table (internal functions may resolve to a neighboring exported function, use the unstripped version): ";
 		for (size_t i = 0; i < dyn.size(); i++)
-			cout << (i ? "、" : "") << dyn[i];
+			cout << (i ? ", " : "") << dyn[i];
 		cout << "\n";
 	}
 	cout << "\n";
 
-	// 按函数汇总
-	// 按"文件 + 函数"汇总，不同文件中的同名函数分开统计
+	// Summary by function
+	// Summarize by "file + function", functions with the same name in different files are counted separately
 	struct Agg
 	{
 		string func, file;
@@ -108,7 +115,7 @@ int resolveAddrList(const Options& opt)
 	map<string, Agg> byFunc;
 	for (auto& r : rows)
 	{
-		string func = r.ok ? r.func : r.addr + "（未解析）";
+		string func = r.ok ? r.func : r.addr + " (unresolved)";
 		Agg& a = byFunc[r.file + '\t' + func];
 		a.func = func;
 		a.file = baseName(r.file);
@@ -125,7 +132,7 @@ int resolveAddrList(const Options& opt)
 			return a.second.incl > b.second.incl;
 		});
 
-	cout << "## 按函数汇总\n\n| 排名 | 函数 | 文件 | 自身 | 累计 | 地址数 |\n| --- | --- | --- | --- | --- | --- |\n";
+	cout << "## Summary by function\n\n| Rank | Function | File | Self | Total | Addresses |\n| --- | --- | --- | --- | --- | --- |\n";
 	int rank = 0;
 	for (auto& f : funcs)
 	{
@@ -135,9 +142,9 @@ int resolveAddrList(const Options& opt)
 			 << pctStr(f.second.self, total) << " | " << pctStr(f.second.incl, total) << " | " << f.second.addrs
 			 << " |\n";
 	}
-	cout << "\n累计占比是该函数各地址的累计样本之和，函数递归调用时会偏大。\n\n";
+	cout << "\nThe total share is the sum of the total samples of all addresses of the function, it is too large when the function is called recursively.\n\n";
 
-	cout << "## 按地址明细\n\n| 文件 | 地址 | 函数+偏移 | 自身 | 累计 |\n| --- | --- | --- | --- | --- |\n";
+	cout << "## Details by address\n\n| File | Address | Function+offset | Self | Total |\n| --- | --- | --- | --- | --- |\n";
 	rank = 0;
 	for (auto& r : rows)
 	{
@@ -147,10 +154,10 @@ int resolveAddrList(const Options& opt)
 		if (r.ok)
 			fn << pretty(r.func, 90) << "+0x" << hex << r.off;
 		else
-			fn << "（未解析）";
+			fn << " (unresolved)";
 		cout << "| " << baseName(r.file) << " | " << r.addr << " | " << fn.str() << " | " << pctStr(r.self, total)
 			 << " | " << pctStr(r.incl, total) << " |\n";
 	}
-	cout << "\n调用者一侧的地址是返回地址（调用指令的下一条），偶尔会落到相邻函数，以自身占比高的地址为准。\n";
+	cout << "\nAddresses on the caller side are return addresses (the instruction after the call) and sometimes fall into a neighboring function; trust the addresses with a high self share.\n";
 	return 0;
 }

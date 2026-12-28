@@ -1,4 +1,4 @@
-// cgi_common.h - CGI 程序公用工具：JSON 读写、HTTP 响应、请求参数、子进程执行
+// cgi_common.h - shared utilities for the CGI programs: JSON read/write, HTTP responses, request parameters, child process execution
 #pragma once
 
 #include <functional>
@@ -7,21 +7,21 @@
 #include <string>
 #include <vector>
 
-// ---------------- 请求错误 ----------------
+// ---------------- Request errors ----------------
 
-// 由用户输入引起的错误，返回 400 和错误信息
+// Error caused by user input; responds with 400 and the error message
 struct RequestError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-// ---------------- JSON 输出 ----------------
+// ---------------- JSON output ----------------
 
-// 转成带引号、已转义的 JSON 字符串
+// Convert to a quoted, escaped JSON string
 std::string jsonString(const std::string& s);
 
 class JsonArray;
 
-// JSON 对象，按添加顺序输出字段
+// JSON object, fields are output in the order they were added
 class JsonObject {
 public:
     JsonObject& add(const std::string& key, const std::string& value);
@@ -44,7 +44,7 @@ public:
     JsonArray& add(const std::string& value);
     JsonArray& add(const JsonObject& value);
     JsonArray& add(const JsonArray& value);
-    // 直接加入一段已经是合法 JSON 的文本（调用方保证格式正确）
+    // Add text that is already valid JSON as is (the caller guarantees the format)
     JsonArray& addRaw(const std::string& json) { return raw(json); }
     bool empty() const { return body_.empty(); }
     std::string str() const { return "[" + body_ + "]"; }
@@ -54,14 +54,14 @@ private:
     std::string body_;
 };
 
-// ---------------- JSON 输入 ----------------
+// ---------------- JSON input ----------------
 
-// 请求参数：来自 JSON 请求体（只支持一层对象）或 URL 查询串。数字、true/false 按原文保存为字符串
+// Request parameters: from a JSON request body (only a flat object is supported) or the URL query string. Numbers and true/false are kept as strings, as written
 class Params {
 public:
-    // 解析 {"key": "value", "port": 161, ...}，格式不对时抛 RequestError
+    // Parse {"key": "value", "port": 161, ...}; throws RequestError on a bad format
     static Params fromJson(const std::string& text);
-    // 解析 a=1&b=%E4%B8%AD 并做 URL 解码（+ 解码为空格）；忽略空值，重复的键取第一个
+    // Parse a=1&b=%E4%B8%AD and URL-decode it (+ decodes to a space); empty values are ignored, the first of duplicate keys is used
     static Params fromQuery(const std::string& qs);
 
     bool has(const std::string& key) const { return values_.count(key) > 0; }
@@ -71,27 +71,27 @@ private:
     std::map<std::string, std::string> values_;
 };
 
-// ---------------- HTTP 响应 ----------------
+// ---------------- HTTP responses ----------------
 
 void respond(const char* status, const JsonObject& body);
 void respondError(const char* status, const std::string& msg);
 
-// ---------------- 子进程 ----------------
+// ---------------- Child processes ----------------
 
 struct ProcessResult {
-    int exitCode = -1;      // 正常退出时的返回码；被信号终止时为 -信号值
-    std::string out;        // stdout（未设置 onStdout 时）
+    int exitCode = -1;      // exit code on normal exit; -signal number when killed by a signal
+    std::string out;        // stdout (when onStdout is not set)
     std::string err;        // stderr
-    bool timedOut = false;  // 超过 timeoutSec 被终止
-    bool stopped = false;   // onStdout 返回 false 后被终止
+    bool timedOut = false;  // killed after exceeding timeoutSec
+    bool stopped = false;   // killed after onStdout returned false
 };
 
-// 以参数列表方式执行命令（不经过 shell），stdin 为 /dev/null。
-// 设置 onStdout 时，stdout 按块交给回调处理，回调返回 false 表示提前结束（进程会被终止）
+// Run a command from an argument list (no shell), stdin is /dev/null.
+// When onStdout is set, stdout is passed to the callback in chunks; the callback returns false to stop early (the process is killed)
 ProcessResult runProcess(const std::vector<std::string>& args, double timeoutSec,
                          const std::function<bool(const std::string&)>& onStdout = nullptr);
 
-// ---------------- 其他 ----------------
+// ---------------- Other ----------------
 
 std::string getenvStr(const char* name);
 bool startsWith(const std::string& s, const std::string& prefix);
